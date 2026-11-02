@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 from ampbomb.checks.recursive_depth.check import RecursiveDepthCheck
@@ -57,3 +58,29 @@ def test_js_bounded_descent_is_not_flagged():
 def test_file_with_no_recursion_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "no_recursion.py")
     assert findings == []
+
+
+def test_method_based_self_recursion_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "method_recursion.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
+    # Every function calls every other function once - an ordinary shape for
+    # a dispatch table or visitor, and the thing that used to make cycle
+    # detection exponential before it was rewritten around Tarjan's SCC.
+    n = 30
+    functions = []
+    for i in range(n):
+        calls = "\n    ".join(f"f{j}(x)" for j in range(n) if j != i)
+        functions.append(f"def f{i}(x):\n    {calls}\n    return x")
+    source_path = tmp_path / "dense.py"
+    source_path.write_text("\n\n".join(functions))
+
+    start = time.monotonic()
+    findings = RecursiveDepthCheck().run(source_path)
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 5.0
+    assert len(findings) == n * (n - 1)

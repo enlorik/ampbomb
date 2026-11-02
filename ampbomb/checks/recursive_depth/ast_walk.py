@@ -1,5 +1,5 @@
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import tree_sitter
@@ -33,12 +33,6 @@ class RecursiveCall:
     callee: str
     call_node: object
     function_node: object
-
-
-@dataclass
-class RecursionCycle:
-    function_names: list[str]
-    call_sites: list[RecursiveCall] = field(default_factory=list)
 
 
 def language_for(path: Path):
@@ -92,6 +86,21 @@ def _text_of_identifier(node) -> str:
     return node.text.decode("utf-8", errors="ignore") if node.text else ""
 
 
+def _callee_name(func_node) -> str | None:
+    if func_node.type == "identifier":
+        return _text_of_identifier(func_node)
+    if func_node.type in ("attribute", "member_expression"):
+        # self.parse_expression(...) / this.parseExpression(...): a method
+        # calling itself (or a sibling method) through a receiver, not a
+        # bare name - still a real recursive call for our purposes.
+        prop = func_node.child_by_field_name("attribute") or func_node.child_by_field_name(
+            "property"
+        )
+        if prop is not None and prop.type == "identifier":
+            return _text_of_identifier(prop)
+    return None
+
+
 def find_call_sites(function_node, known_names: set[str]) -> list[tuple[str, object]]:
     body = function_node.child_by_field_name("body")
     if body is None:
@@ -101,61 +110,104 @@ def find_call_sites(function_node, known_names: set[str]) -> list[tuple[str, obj
         if node.type not in _CALL_KINDS:
             continue
         func = node.child_by_field_name("function")
-        if func is None or func.type != "identifier":
+        if func is None:
             continue
-        name = _text_of_identifier(func)
+        name = _callee_name(func)
         if name in known_names:
             results.append((name, node))
     return results
 
 
-def find_recursion_cycles(root) -> list[RecursionCycle]:
+def find_recursion_cycles(root) -> list[RecursiveCall]:
+    """Find every recursive call site (self-recursion and mutual recursion
+    among 2+ functions). Uses Tarjan's SCC algorithm - O(V+E) - rather than
+    enumerating every simple cycle, which is exponential on dense call
+    graphs (a file where many functions all call each other)."""
     functions = find_function_defs(root)
     names = set(functions)
     call_edges: dict[str, list[tuple[str, object]]] = {
         name: find_call_sites(node, names) for name, node in functions.items()
     }
 
-    cycles: list[RecursionCycle] = []
-    seen_cycle_sigs: set[frozenset] = set()
+    scc_id = _tarjan_scc({name: [callee for callee, _ in edges] for name, edges in call_edges.items()})
 
-    for start in names:
-        path: list[str] = []
-        _dfs_cycles(start, call_edges, path, set(), cycles, seen_cycle_sigs, functions)
+    recursive_calls: list[RecursiveCall] = []
+    for caller, edges in call_edges.items():
+        for callee, call_node in edges:
+            is_self_loop = caller == callee
+            same_scc = scc_id.get(caller) == scc_id.get(callee) and scc_id.get(caller) is not None
+            if is_self_loop or same_scc:
+                recursive_calls.append(
+                    RecursiveCall(
+                        caller=caller,
+                        callee=callee,
+                        call_node=call_node,
+                        function_node=functions[caller],
+                    )
+                )
+    return recursive_calls
 
-    return cycles
 
+def _tarjan_scc(graph: dict[str, list[str]]) -> dict[str, int]:
+    """Standard Tarjan's strongly-connected-components algorithm, run
+    iteratively to avoid Python recursion-depth limits on files with many
+    functions. Returns name -> scc id; functions in a singleton SCC with no
+    self-loop (i.e. not actually part of any cycle) get their own unique id
+    and will never match another function's id."""
+    index_counter = [0]
+    index: dict[str, int] = {}
+    lowlink: dict[str, int] = {}
+    on_stack: dict[str, bool] = {}
+    stack: list[str] = []
+    scc_id: dict[str, int] = {}
+    next_scc_id = [0]
 
-def _dfs_cycles(node, call_edges, path, on_path, cycles, seen_sigs, functions):
-    if node in on_path:
-        cycle_start = path.index(node)
-        cycle_names = path[cycle_start:]
-        sig = frozenset(cycle_names)
-        if sig not in seen_sigs:
-            seen_sigs.add(sig)
-            call_sites = []
-            for i, caller in enumerate(cycle_names):
-                callee = cycle_names[(i + 1) % len(cycle_names)]
-                for callee_name, call_node in call_edges.get(caller, []):
-                    if callee_name == callee:
-                        call_sites.append(
-                            RecursiveCall(
-                                caller=caller,
-                                callee=callee,
-                                call_node=call_node,
-                                function_node=functions[caller],
-                            )
-                        )
-            cycles.append(RecursionCycle(function_names=cycle_names, call_sites=call_sites))
-        return
+    for start in graph:
+        if start in index:
+            continue
+        # (node, iterator-position-in-neighbors) work stack for an iterative
+        # Tarjan so one huge call graph can't blow the Python call stack.
+        work: list[tuple[str, int]] = [(start, 0)]
+        while work:
+            node, i = work[-1]
+            if i == 0:
+                index[node] = index_counter[0]
+                lowlink[node] = index_counter[0]
+                index_counter[0] += 1
+                stack.append(node)
+                on_stack[node] = True
 
-    path.append(node)
-    on_path.add(node)
-    for callee_name, _ in call_edges.get(node, []):
-        if callee_name in call_edges:
-            _dfs_cycles(callee_name, call_edges, path, on_path, cycles, seen_sigs, functions)
-    path.pop()
-    on_path.discard(node)
+            neighbors = graph.get(node, [])
+            recursed = False
+            while i < len(neighbors):
+                neighbor = neighbors[i]
+                i += 1
+                if neighbor not in index:
+                    work[-1] = (node, i)
+                    work.append((neighbor, 0))
+                    recursed = True
+                    break
+                if on_stack.get(neighbor):
+                    lowlink[node] = min(lowlink[node], index[neighbor])
+            if recursed:
+                continue
+
+            work[-1] = (node, i)
+            if i >= len(neighbors):
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    lowlink[parent] = min(lowlink[parent], lowlink[node])
+                if lowlink[node] == index[node]:
+                    current_id = next_scc_id[0]
+                    next_scc_id[0] += 1
+                    while True:
+                        member = stack.pop()
+                        on_stack[member] = False
+                        scc_id[member] = current_id
+                        if member == node:
+                            break
+    return scc_id
 
 
 def parameter_names_with_numeric_defaults(function_node, source: bytes) -> dict[str, bool]:

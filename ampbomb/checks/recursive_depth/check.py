@@ -14,7 +14,6 @@ class RecursiveDepthCheck(Check):
     name = "recursive-depth"
     languages: ClassVar[list[str]] = ["python", "js", "ts"]
     severity = "medium"
-    experimental = True
 
     def applies_to(self, path: Path) -> bool:
         return path.suffix.lower() in _SCAN_EXTS
@@ -26,31 +25,30 @@ class RecursiveDepthCheck(Check):
         tree, source = parsed
         root = tree.root_node
 
-        cycles = ast_walk.find_recursion_cycles(root)
-        if not cycles:
+        recursive_calls = ast_walk.find_recursion_cycles(root)
+        if not recursive_calls:
             return []
 
         module_constants = ast_walk.module_level_numeric_constants(root, source)
 
         findings = []
-        for cycle in cycles:
-            for recursive_call in cycle.call_sites:
-                confidence = _assess_guard(recursive_call, module_constants, source)
-                if confidence is None:
-                    continue
-                findings.append(
-                    Finding(
-                        rule_id=_RULE_ID,
-                        message=(
-                            f"recursive call from '{recursive_call.caller}' to "
-                            f"'{recursive_call.callee}' with no confirmed depth guard"
-                        ),
-                        severity=self.severity,
-                        file_path=str(file_path),
-                        line=recursive_call.call_node.start_point[0] + 1,
-                        confidence=confidence,
-                    )
+        for recursive_call in recursive_calls:
+            confidence = _assess_guard(recursive_call, module_constants, source)
+            if confidence is None:
+                continue
+            findings.append(
+                Finding(
+                    rule_id=_RULE_ID,
+                    message=(
+                        f"recursive call from '{recursive_call.caller}' to "
+                        f"'{recursive_call.callee}' with no confirmed depth guard"
+                    ),
+                    severity=self.severity,
+                    file_path=str(file_path),
+                    line=recursive_call.call_node.start_point[0] + 1,
+                    confidence=confidence,
                 )
+            )
         return findings
 
 
