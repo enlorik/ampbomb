@@ -1,11 +1,16 @@
 import brotli
 
+MAX_OUTPUT_SIZE = 64 * 1024 * 1024
+
 
 def decompress_stream(response):
-    decompressor = brotli.Decompressor(
-        large_window=True,  # BROTLI_DECODER_PARAM_LARGE_WINDOW
-    )
+    decompressor = brotli.Decompressor()
+    total = 0
     result = b""
     for chunk in response.iter_content(chunk_size=8192):
-        result += decompressor.decompress(chunk)
+        data = decompressor.process(chunk)
+        total += len(data)
+        if total > MAX_OUTPUT_SIZE:
+            break
+        result += data
     return result

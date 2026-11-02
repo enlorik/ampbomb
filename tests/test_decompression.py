@@ -15,7 +15,7 @@ def test_unbounded_zstd_decompressobj_loop_is_flagged():
     assert findings[0].rule_id == "decompression.unbounded-window-decompress"
 
 
-def test_zstd_with_windowlogmax_set_is_not_flagged():
+def test_zstd_with_max_window_size_set_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "zstd_loop.py")
     assert findings == []
 
@@ -31,7 +31,7 @@ def test_unbounded_brotli_decompress_loop_is_flagged():
     assert findings[0].rule_id == "decompression.unbounded-window-decompress"
 
 
-def test_brotli_with_large_window_set_is_not_flagged():
+def test_brotli_with_running_size_guard_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "brotli_loop.py")
     assert findings == []
 

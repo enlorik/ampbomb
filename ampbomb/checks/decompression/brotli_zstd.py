@@ -6,19 +6,29 @@ from ampbomb.checks.base import Finding
 
 _RULE_ID = "decompression.unbounded-window-decompress"
 
+# brotli's Decompressor() (the `brotli` PyPI package) takes no constructor
+# arguments at all, so there is no window/size-cap option to detect for it in
+# Python - the only real mitigation is a running-size check that breaks the
+# loop. The `brotli` package's streaming method is .process(); the
+# `brotlicffi` package also exposes .decompress() as an alias, so both are
+# treated as decompress call sites. zstandard.ZstdDecompressor does expose a
+# real, working window cap via the max_window_size constructor kwarg, which
+# is what we look for.
 _GUARD_NAME_RE = re.compile(r"(?i)max|limit|cap")
-_PY_BROTLI_WINDOW_GUARD = re.compile(r"LARGE_WINDOW")
-_PY_ZSTD_WINDOW_GUARD = re.compile(r"(?i)windowlogmax")
+_ZSTD_WINDOW_CAP_KWARG = "max_window_size"
 
-_BROTLI_METHOD = "decompress"
+_BROTLI_METHODS = {"process", "decompress"}
 _ZSTD_METHOD = "decompressobj"
 
 _JS_BROTLI_HINT = re.compile(r"brotliDecompress")
 _JS_ZSTD_HINT = re.compile(r"@mongodb-js/zstd")
 _JS_BROTLI_CALL_RE = re.compile(r"brotliDecompress(?:Sync)?\s*\(")
 _JS_ZSTD_CALL_RE = re.compile(r"\bdecompress\s*\(")
+# zlib.constants.BROTLI_DECODER_PARAM_LARGE_WINDOW is a real Node option
+# accepted by zlib.brotliDecompress(Sync). @mongodb-js/zstd's decompress()
+# takes a single buffer argument and has no options at all, so zstd has no
+# equivalent text guard - only the running-size+break pattern applies to it.
 _JS_BROTLI_WINDOW_GUARD = re.compile(r"LARGE_WINDOW")
-_JS_ZSTD_WINDOW_GUARD = re.compile(r"(?i)windowlogmax")
 _JS_GUARD_LINE_RE = re.compile(r"(?i)(max|limit|cap)\w*\s*[<>]|[<>]\s*\w*(max|limit|cap)")
 _JS_BREAK_RE = re.compile(r"\bbreak\b")
 
@@ -49,27 +59,34 @@ def _analyze_python(file_path: Path) -> list[Finding]:
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
 
-        if uses_brotli and node.func.attr == _BROTLI_METHOD:
+        if uses_brotli and node.func.attr in _BROTLI_METHODS:
             library = "brotli"
-            window_guard = _PY_BROTLI_WINDOW_GUARD
         elif uses_zstd and node.func.attr == _ZSTD_METHOD:
             library = "zstandard"
-            window_guard = _PY_ZSTD_WINDOW_GUARD
         else:
             continue
 
-        if window_guard.search(source):
+        scope = _enclosing_scope(tree, node)
+        if library == "zstandard" and _scope_has_zstd_window_cap(scope):
             continue
-        if _scope_has_running_size_guard(_enclosing_scope(tree, node)):
+        if _scope_has_running_size_guard(scope):
             continue
+
+        if library == "brotli":
+            message = (
+                "brotli decompress call inside a loop with no running-size "
+                "check (brotli's Decompressor has no size-cap constructor option)"
+            )
+        else:
+            message = (
+                "zstandard decompress call with no max_window_size cap and "
+                "no running-size check"
+            )
 
         findings.append(
             Finding(
                 rule_id=_RULE_ID,
-                message=(
-                    f"{library} decompress call with no large-window/size-cap "
-                    f"guard and no running-size check"
-                ),
+                message=message,
                 severity="high",
                 file_path=str(file_path),
                 line=node.lineno,
@@ -87,6 +104,19 @@ def _enclosing_scope(tree: ast.AST, call_node: ast.Call) -> ast.AST:
         ):
             scope = node
     return scope
+
+
+def _scope_has_zstd_window_cap(scope: ast.AST) -> bool:
+    for node in ast.walk(scope):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        callee_name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+        if callee_name != "ZstdDecompressor":
+            continue
+        if any(kw.arg == _ZSTD_WINDOW_CAP_KWARG for kw in node.keywords):
+            return True
+    return False
 
 
 def _scope_has_running_size_guard(scope: ast.AST) -> bool:
@@ -127,12 +157,12 @@ def _analyze_js(file_path: Path) -> list[Finding]:
         return []
 
     if uses_brotli:
-        library, call_re, window_guard = "brotli", _JS_BROTLI_CALL_RE, _JS_BROTLI_WINDOW_GUARD
+        library, call_re = "brotli", _JS_BROTLI_CALL_RE
+        if _JS_BROTLI_WINDOW_GUARD.search(source):
+            return []
     else:
-        library, call_re, window_guard = "zstd", _JS_ZSTD_CALL_RE, _JS_ZSTD_WINDOW_GUARD
+        library, call_re = "zstd", _JS_ZSTD_CALL_RE
 
-    if window_guard.search(source):
-        return []
     if _JS_GUARD_LINE_RE.search(source) and _JS_BREAK_RE.search(source):
         return []
 
