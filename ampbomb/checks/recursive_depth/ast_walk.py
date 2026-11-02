@@ -29,7 +29,8 @@ _DEFAULT_PARAM_KINDS = {
 }
 _DECLARATOR_KINDS = {"variable_declarator"}
 _SELF_RECEIVER_NAMES = {"self", "this"}
-_EARLY_EXIT_RE = re.compile(r"(?i)\b(return|raise|throw|break)\b")
+_EXIT_STATEMENT_KINDS = {"return_statement", "raise_statement", "throw_statement", "break_statement"}
+_BLOCK_KINDS = {"block", "statement_block"}
 
 _EMPTY_CHECK_RE = re.compile(
     r"(?i)(^not\s+{p}$)|(^!\s*{p}$)|(len\(\s*{p}\s*\)\s*==\s*0)|"
@@ -358,7 +359,32 @@ def module_level_numeric_constants(root, source: bytes) -> set[str]:
 
 
 def _is_early_exit(node, source: bytes) -> bool:
-    return bool(_EARLY_EXIT_RE.search(_text(node, source)))
+    """True if every control-flow path through `node` ends in an early
+    exit (return/raise/throw/break) rather than falling through. A plain
+    text search for those keywords would also match one buried behind some
+    further, non-exhaustive nested conditional inside `node` (`if x: if
+    maybe: return` only exits when both conditions hold) - walk the actual
+    structure instead so an exit that isn't actually guaranteed can't be
+    mistaken for one that is. `source` is unused; kept for call-site
+    compatibility."""
+    if node is None:
+        return False
+    if node.type in _EXIT_STATEMENT_KINDS:
+        return True
+    if node.type in _BLOCK_KINDS:
+        return any(_is_early_exit(child, source) for child in node.named_children)
+    if node.type == "if_statement":
+        if not _is_early_exit(node.child_by_field_name("consequence"), source):
+            return False
+        alternatives = node.children_by_field_name("alternative")
+        if not alternatives:
+            return False
+        return all(_is_early_exit(alt, source) for alt in alternatives)
+    if node.type == "elif_clause":
+        return _is_early_exit(node.child_by_field_name("consequence"), source)
+    if node.type == "else_clause":
+        return _is_early_exit(node.child_by_field_name("body"), source)
+    return False
 
 
 _FLIPPED_OPERATOR = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}

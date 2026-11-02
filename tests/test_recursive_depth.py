@@ -240,6 +240,19 @@ def test_guard_nested_inside_unrelated_loop_is_still_flagged():
     assert findings[0].confidence == "high"
 
 
+def test_guard_with_non_exhaustive_nested_consequence_is_still_flagged():
+    # The outer `if n > max_n:` is a genuine sibling of the call, but its
+    # own consequence only exits on a further, never-true condition
+    # (`if False: return`) - the outer branch falls through regardless, so
+    # the call after it is still reached unconditionally. A raw text
+    # search for "return" inside the consequence would wrongly see this as
+    # a guaranteed exit; it must actually confirm every path through the
+    # consequence exits before trusting it as a guard.
+    findings = _run(_TESTDATA / "vulnerable" / "guard_consequence_not_exhaustive.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
