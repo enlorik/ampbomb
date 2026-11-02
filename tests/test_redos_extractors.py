@@ -50,3 +50,75 @@ def test_cpp_file_produces_zero_patterns_and_no_crash(tmp_path):
     file_path = _write(tmp_path, "validator.cpp", content)
 
     assert extract_from_file(file_path) == []
+
+
+def test_java_string_escapes_are_decoded(tmp_path):
+    # Java string literals have no \w/\d/\s escape, so a regex author must
+    # double the backslash ("\\w") to produce a single-backslash \w at
+    # runtime. The raw source slice keeps both backslashes; extraction must
+    # decode it to the single-backslash pattern Pattern.compile() actually
+    # receives.
+    content = (
+        "import java.util.regex.Pattern;\n\n"
+        "class Validator {\n"
+        "    static Pattern TOKEN = Pattern.compile(\"^(\\\\w+)+$\");\n"
+        "}\n"
+    )
+    file_path = _write(tmp_path, "Validator.java", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert r"^(\w+)+$" in patterns
+    assert r"^(\\w+)+$" not in patterns
+
+
+def test_js_regex_literal_flags_are_captured(tmp_path):
+    content = "const pattern = /^(a|A)+$/i;\n"
+    file_path = _write(tmp_path, "validator.js", content)
+
+    extracted = extract_from_file(file_path)
+
+    assert any(p.pattern == "^(a|A)+$" and p.flags == "i" for p in extracted)
+
+
+def test_go_quoted_string_pattern_is_extracted(tmp_path):
+    # Non-backtick Go strings use the same backslash-escaping rules as
+    # Java/JS strings, and previously tripped a backreference bug that kept
+    # this branch from matching at all.
+    content = (
+        "package validator\n\n"
+        'var tokenPattern = regexp.MustCompile("(a+)+$")\n'
+    )
+    file_path = _write(tmp_path, "validator.go", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert "(a+)+$" in patterns
+
+
+def test_python_search_call_is_marked_unanchored(tmp_path):
+    content = (
+        "import re\n\n"
+        "def has_token(value):\n"
+        '    return re.search(r"([^,]+,)+", value) is not None\n'
+    )
+    file_path = _write(tmp_path, "validator.py", content)
+
+    extracted = extract_from_file(file_path)
+
+    assert any(p.pattern == "([^,]+,)+" and p.unanchored_search for p in extracted)
+
+
+def test_python_match_call_is_not_marked_unanchored(tmp_path):
+    content = (
+        "import re\n\n"
+        "def has_token(value):\n"
+        '    return re.match(r"([^,]+,)+", value) is not None\n'
+    )
+    file_path = _write(tmp_path, "validator.py", content)
+
+    extracted = extract_from_file(file_path)
+
+    assert any(
+        p.pattern == "([^,]+,)+" and not p.unanchored_search for p in extracted
+    )

@@ -6,11 +6,27 @@ from dataclasses import dataclass
 TIMEOUT_SECONDS = 1.5
 TEST_N = 5000
 
+# JS-style regex-literal flag characters mapped to the equivalent Python `re`
+# flag. "g"/"y"/"u" don't have a meaningful equivalent for a single
+# re.search() call, so they're intentionally left unmapped.
+_FLAG_TO_RE_FLAG = {
+    "i": re.IGNORECASE,
+    "s": re.DOTALL,
+    "m": re.MULTILINE,
+}
+
 # A catastrophic match holds the GIL for its entire duration (CPython's re
 # engine never yields it), so a thread racing it against a timer never gets
 # scheduled to notice the timeout. Running the match in a subprocess is what
 # actually lets us enforce a hard, killable timeout.
-_WORKER = "import re, sys; re.search(sys.argv[1], sys.argv[2])"
+_WORKER = "import re, sys; re.search(sys.argv[1], sys.argv[2], int(sys.argv[3]))"
+
+
+def _flags_to_int(flags: str) -> int:
+    value = 0
+    for char in flags:
+        value |= _FLAG_TO_RE_FLAG.get(char, 0)
+    return value
 
 
 @dataclass
@@ -35,10 +51,10 @@ def _attack_shapes(n: int) -> dict[str, str]:
     }
 
 
-def _times_out(pattern: str, text: str, timeout: float) -> bool:
+def _times_out(pattern: str, text: str, re_flags: int, timeout: float) -> bool:
     try:
         subprocess.run(
-            [sys.executable, "-c", _WORKER, pattern, text],
+            [sys.executable, "-c", _WORKER, pattern, text, str(re_flags)],
             timeout=timeout,
             capture_output=True,
             check=False,
@@ -49,15 +65,16 @@ def _times_out(pattern: str, text: str, timeout: float) -> bool:
 
 
 def check_pattern(
-    pattern: str, timeout: float = TIMEOUT_SECONDS, n: int = TEST_N
+    pattern: str, timeout: float = TIMEOUT_SECONDS, n: int = TEST_N, flags: str = ""
 ) -> TimingResult:
+    re_flags = _flags_to_int(flags)
     try:
-        re.compile(pattern)
+        re.compile(pattern, re_flags)
     except re.error:
         return TimingResult(vulnerable=False, attack_string=None)
 
     for shape_name, text in _attack_shapes(n).items():
-        if _times_out(pattern, text, timeout):
+        if _times_out(pattern, text, re_flags, timeout):
             return TimingResult(vulnerable=True, attack_string=text, shape=shape_name)
 
     return TimingResult(vulnerable=False, attack_string=None)
