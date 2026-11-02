@@ -307,6 +307,7 @@ def _is_early_exit(node, source: bytes) -> bool:
 
 
 _FLIPPED_OPERATOR = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
+_NEGATED_OPERATOR = {"<": ">=", ">": "<=", "<=": ">", ">=": "<", "==": "!=", "!=": "=="}
 
 
 def required_delta_for_termination(operator: str, wraps_call: bool) -> str | None:
@@ -332,14 +333,23 @@ def required_delta_for_termination(operator: str, wraps_call: bool) -> str | Non
 
 def find_guarding_comparisons_before(function_node, call_node, source: bytes):
     """Yield (identifier_name, other_operand_node, operator, wraps_call) for
-    comparisons that actually gate reaching `call_node` - i.e. the
-    comparison is the condition of an if-statement that either wraps the
-    call (recursion only happens inside the branch) or early-exits
-    (return/raise/throw/break) before the call is reached. A comparison that
-    merely appears earlier in the function in unrelated code (an assignment,
-    an unused local) does not count - it gates nothing. `operator` is always
-    expressed from the identifier's point of view (`ident OP other`), even
-    when the identifier was written on the right of the source comparison.
+    comparisons that actually gate reaching `call_node`:
+
+    - the call sits in the if-statement's consequence (then-branch): gated
+      by the condition being true, as written;
+    - the call sits in the if-statement's alternative (else-branch): gated
+      by the condition being *false* - the operator is negated so the rest
+      of the analysis still reasons about the condition that's actually
+      true when the call runs;
+    - the call is reached unconditionally after the if-statement, whose
+      consequence early-exits (return/raise/throw/break): gated by the
+      condition firing before the call is ever reached.
+
+    A comparison that merely appears earlier in the function in unrelated
+    code (an assignment, an unused local, a sibling statement) does not
+    count - it gates nothing. `operator` is always expressed from the
+    identifier's point of view (`ident OP other`), even when the identifier
+    was written on the right of the source comparison.
     """
     body = function_node.child_by_field_name("body")
     if body is None:
@@ -349,18 +359,26 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
     for node in _walk(body):
         if node.type != "if_statement":
             continue
-        wraps_call = _contains(node, call_node)
-        if not wraps_call and node.start_byte >= call_start:
-            continue
 
         condition = node.child_by_field_name("condition")
         consequence = node.child_by_field_name("consequence")
+        alternative = node.child_by_field_name("alternative")
         if condition is None:
             continue
 
-        if not wraps_call:
-            if consequence is None or not _is_early_exit(consequence, source):
-                continue
+        in_consequence = consequence is not None and _contains(consequence, call_node)
+        in_alternative = alternative is not None and _contains(alternative, call_node)
+
+        if in_consequence:
+            wraps_call, negate = True, False
+        elif in_alternative:
+            wraps_call, negate = True, True
+        elif node.start_byte < call_start and (
+            consequence is not None and _is_early_exit(consequence, source)
+        ):
+            wraps_call, negate = False, False
+        else:
+            continue
 
         for cmp_node in _walk(condition):
             if cmp_node.type not in _BINARY_KINDS:
@@ -368,6 +386,8 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
             operator = _operator_token(cmp_node)
             if operator not in _COMPARISON_OPERATORS:
                 continue
+            if negate:
+                operator = _NEGATED_OPERATOR[operator]
             left, right = _left_right(cmp_node)
             if left is None or right is None:
                 continue

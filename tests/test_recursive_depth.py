@@ -106,6 +106,23 @@ def test_growing_argument_is_not_mistaken_for_a_shrink():
     assert findings[0].confidence == "high"
 
 
+def test_recursive_call_in_else_branch_with_real_bound_is_not_flagged():
+    # The guard condition is written as the early-exit shape in the *then*
+    # branch, and the recursive call lives in the *else* - gated by the
+    # condition being false, not true. Must not be confused with an
+    # unconditional call that merely happens to sit inside the if-statement.
+    findings = _run(_TESTDATA / "safe" / "else_branch_bounded.py")
+    assert findings == []
+
+
+def test_recursive_call_in_else_branch_without_real_bound_is_flagged():
+    # Same shape as the safe case above, but depth moves the wrong way
+    # (decrementing away from a fixed upper limit) so it never terminates.
+    findings = _run(_TESTDATA / "vulnerable" / "else_branch_unbounded.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
