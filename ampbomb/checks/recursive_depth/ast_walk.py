@@ -5,9 +5,11 @@ from pathlib import Path
 import tree_sitter
 import tree_sitter_javascript as tsjavascript
 import tree_sitter_python as tspython
+import tree_sitter_typescript as tstypescript
 
 _PY_LANGUAGE = tree_sitter.Language(tspython.language())
 _JS_LANGUAGE = tree_sitter.Language(tsjavascript.language())
+_TS_LANGUAGE = tree_sitter.Language(tstypescript.language_typescript())
 
 _FUNCTION_KINDS = {"function_definition", "function_declaration", "method_definition"}
 _CLASS_KINDS = {"class_definition", "class_declaration"}
@@ -19,7 +21,12 @@ _NUMBER_KINDS = {"integer", "float", "number"}
 _BINARY_KINDS = {"comparison_operator", "binary_expression", "binary_operator"}
 _ASSIGN_KINDS = {"assignment", "assignment_expression"}
 _AUGASSIGN_KINDS = {"augmented_assignment", "augmented_assignment_expression"}
-_DEFAULT_PARAM_KINDS = {"default_parameter", "assignment_pattern"}
+_DEFAULT_PARAM_KINDS = {
+    "default_parameter",
+    "assignment_pattern",
+    "required_parameter",
+    "optional_parameter",
+}
 _DECLARATOR_KINDS = {"variable_declarator"}
 _SELF_RECEIVER_NAMES = {"self", "this"}
 _EARLY_EXIT_RE = re.compile(r"(?i)\b(return|raise|throw|break)\b")
@@ -46,8 +53,10 @@ def language_for(path: Path):
     suffix = path.suffix.lower()
     if suffix == ".py":
         return _PY_LANGUAGE
-    if suffix in (".js", ".ts"):
+    if suffix == ".js":
         return _JS_LANGUAGE
+    if suffix == ".ts":
+        return _TS_LANGUAGE
     return None
 
 
@@ -148,7 +157,7 @@ def _resolve_callee_key(
         prop = func_node.child_by_field_name("attribute") or func_node.child_by_field_name(
             "property"
         )
-        if prop is None or prop.type != "identifier":
+        if prop is None or prop.type not in ("identifier", "property_identifier"):
             return None
         name = _text_of_identifier(prop)
         obj_text = _text_of_identifier(obj) if obj is not None else None
@@ -285,8 +294,14 @@ def parameter_names_with_numeric_defaults(function_node, source: bytes) -> dict[
             result[_text(child, source)] = False
         elif child.type in _DEFAULT_PARAM_KINDS:
             # Python's default_parameter uses name/value fields; JS's
-            # assignment_pattern (for default params) uses left/right.
-            name_node = child.child_by_field_name("name") or child.child_by_field_name("left")
+            # assignment_pattern (for default params) uses left/right;
+            # TypeScript's required_parameter/optional_parameter (used for
+            # every typed parameter, defaulted or not) uses pattern/value.
+            name_node = (
+                child.child_by_field_name("name")
+                or child.child_by_field_name("left")
+                or child.child_by_field_name("pattern")
+            )
             value_node = child.child_by_field_name("value") or child.child_by_field_name("right")
             if name_node is not None:
                 has_numeric_default = value_node is not None and value_node.type in _NUMBER_KINDS

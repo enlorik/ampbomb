@@ -55,6 +55,26 @@ def test_js_bounded_descent_is_not_flagged():
     assert findings == []
 
 
+def test_js_this_method_recursion_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "this_method_recursion.js")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_ts_class_and_generic_recursion_is_flagged():
+    # .ts files must be parsed with the real TypeScript grammar - a typed
+    # class member and a generic function both broke the JS grammar with
+    # parse errors and silently produced zero findings before it was added.
+    findings = _run(_TESTDATA / "vulnerable" / "unbounded_descent.ts")
+    assert len(findings) == 2
+    assert all(f.confidence == "high" for f in findings)
+
+
+def test_ts_bounded_method_recursion_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "bounded_descent.ts")
+    assert findings == []
+
+
 def test_file_with_no_recursion_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "no_recursion.py")
     assert findings == []
