@@ -393,6 +393,37 @@ def required_delta_for_termination(operator: str, wraps_call: bool) -> tuple[str
     return ("-",) if lt_like else ("+",)
 
 
+def _blocks_on_path_to_call(call_node, body):
+    """Yield (block, entry_child) pairs from the call's immediate parent up
+    to and including the function body: `entry_child` is the node on the
+    direct path from `call_node` to `body`, and `block` is its parent - the
+    exact set of containers whose sibling statements are guaranteed to run
+    whenever the call is reached. A guard that is a child of one of these
+    `block`s and precedes `entry_child` genuinely sits on the call's own
+    control-flow path; a guard nested one level deeper, inside some other
+    branch or loop body that isn't itself on this chain, may never execute
+    on the way to the call and must not count."""
+    # tree_sitter.Node defines `==` by tree position, not identity - `is`
+    # would never match here since `.parent`/`.child_by_field_name` mint a
+    # fresh wrapper object on every call.
+    entry_child = call_node
+    while True:
+        block = entry_child.parent
+        if block is None:
+            return
+        yield block, entry_child
+        if block == body:
+            return
+        entry_child = block
+
+
+def _is_sibling_guard_before_call(node, path_blocks) -> bool:
+    return any(
+        node.parent == block and node.start_byte < entry_child.start_byte
+        for block, entry_child in path_blocks
+    )
+
+
 def find_guarding_comparisons_before(function_node, call_node, source: bytes):
     """Yield (identifier_name, other_operand_node, operator, wraps_call) for
     comparisons that actually gate reaching `call_node`:
@@ -413,7 +444,12 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
       that's actually true when the call runs;
     - the call is reached unconditionally after the if-statement, whose
       consequence early-exits (return/raise/throw/break): gated by the
-      condition firing before the call is ever reached.
+      condition firing before the call is ever reached - but only when the
+      if-statement is a genuine block-level sibling on the path to the
+      call. An if-statement nested one level deeper, inside some other
+      branch or loop that isn't on that path, may never run on the way to
+      the call (and its consequence's early exit is itself conditional on
+      whatever encloses it) and must not be mistaken for a guard.
 
     A comparison that merely appears earlier in the function in unrelated
     code (an assignment, an unused local, a sibling statement) does not
@@ -424,7 +460,7 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
     body = function_node.child_by_field_name("body")
     if body is None:
         return
-    call_start = call_node.start_byte
+    path_blocks = list(_blocks_on_path_to_call(call_node, body))
 
     for node in _walk_own_scope(body):
         if node.type != "if_statement":
@@ -458,8 +494,10 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
                         break
 
         if guard_condition is None:
-            if node.start_byte < call_start and (
-                consequence is not None and _is_early_exit(consequence, source)
+            if (
+                consequence is not None
+                and _is_early_exit(consequence, source)
+                and _is_sibling_guard_before_call(node, path_blocks)
             ):
                 guard_condition, wraps_call, negate = condition, False, False
             else:

@@ -221,6 +221,25 @@ def test_nested_helper_guard_does_not_mask_outer_unbounded_recursion():
     assert "helper" not in findings[0].message
 
 
+def test_guard_nested_inside_unrelated_branch_is_still_flagged():
+    # The `if n <= 0: return` only runs when `flag` is also true; when
+    # `flag` is False the call after the outer if is reached completely
+    # unconditionally. A guard nested one level inside a sibling branch
+    # that doesn't contain the call must not be mistaken for one that does.
+    findings = _run(_TESTDATA / "vulnerable" / "guard_inside_unrelated_branch.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_guard_nested_inside_unrelated_loop_is_still_flagged():
+    # Same hole, different shape: the guard lives inside a for-loop body,
+    # but the call sits after the loop, which may run zero iterations (or
+    # never satisfy the guard condition) without ever reaching it.
+    findings = _run(_TESTDATA / "vulnerable" / "guard_inside_unrelated_loop.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
