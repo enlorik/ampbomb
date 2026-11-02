@@ -30,6 +30,12 @@ def test_js_yaml_load_is_flagged():
     assert len(findings) == 1
 
 
+def test_mixed_guarded_and_unguarded_call_flags_only_the_unguarded_one():
+    findings = _run(_TESTDATA / "vulnerable" / "mixed_guarded_and_unguarded.py")
+    assert len(findings) == 1
+    assert findings[0].line == 19
+
+
 def test_custom_loader_with_alias_count_guard_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "guarded_loader.py")
     assert findings == []

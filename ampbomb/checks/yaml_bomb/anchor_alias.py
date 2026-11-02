@@ -28,11 +28,12 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     except (SyntaxError, OSError):
         return []
 
-    if _has_custom_loader_guard(tree, source):
-        return []
+    guarded_class_names = _guarded_loader_class_names(tree, source)
 
     findings = []
     for call_node in _find_yaml_calls(tree):
+        if _call_uses_guarded_loader(call_node, guarded_class_names):
+            continue
         findings.append(
             Finding(
                 rule_id=_RULE_ID,
@@ -83,20 +84,33 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
     return results
 
 
-def _has_custom_loader_guard(tree: ast.AST, source: str) -> bool:
+def _guarded_loader_class_names(tree: ast.AST, source: str) -> set[str]:
+    """Names of classes that subclass a *Loader and override construct_yaml_map
+    with a check that references alias/anchor counting and enforces a bound."""
+    guarded = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef):
             continue
         if not any(_is_loader_base(base) for base in node.bases):
             continue
         for item in node.body:
-            if not isinstance(item, ast.FunctionDef):
+            if not isinstance(item, ast.FunctionDef) or item.name != "construct_yaml_map":
                 continue
             method_source = ast.get_source_segment(source, item) or ""
             has_alias_hint = bool(_ALIAS_GUARD_RE.search(method_source))
             has_count_guard = any(isinstance(n, ast.Compare) for n in ast.walk(item))
             if has_alias_hint and has_count_guard:
-                return True
+                guarded.add(node.name)
+    return guarded
+
+
+def _call_uses_guarded_loader(call_node: ast.Call, guarded_class_names: set[str]) -> bool:
+    for kw in call_node.keywords:
+        if kw.arg != "Loader":
+            continue
+        loader_name = _name_of(kw.value)
+        if loader_name is not None and loader_name in guarded_class_names:
+            return True
     return False
 
 
