@@ -1,0 +1,86 @@
+from pathlib import Path
+
+from ampbomb.checks.decompression.check import DecompressionBombCheck
+
+_TESTDATA = Path(__file__).parent.parent / "testdata" / "decompression"
+
+
+def _run(file_path: Path):
+    return DecompressionBombCheck().run(file_path)
+
+
+def test_unbounded_zstd_decompressobj_loop_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "zstd_loop.py")
+    assert len(findings) == 1
+    assert findings[0].rule_id == "decompression.unbounded-window-decompress"
+
+
+def test_zstd_with_windowlogmax_set_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "zstd_loop.py")
+    assert findings == []
+
+
+def test_zstd_with_running_size_guard_breaking_loop_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "zstd_running_size_guard.py")
+    assert findings == []
+
+
+def test_unbounded_brotli_decompress_loop_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "brotli_loop.py")
+    assert len(findings) == 1
+    assert findings[0].rule_id == "decompression.unbounded-window-decompress"
+
+
+def test_brotli_with_large_window_set_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "brotli_loop.py")
+    assert findings == []
+
+
+def test_gzip_decompress_loop_with_no_size_cap_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "gzip_loop.py")
+    assert any(f.rule_id == "decompression.unbounded-stdlib-decompress" for f in findings)
+
+
+def test_gzip_decompress_loop_with_size_cap_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "gzip_loop.py")
+    assert findings == []
+
+
+def test_zip_extractall_loop_with_no_size_cap_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "zip_extractall.py")
+    assert any(f.rule_id == "decompression.unbounded-stdlib-decompress" for f in findings)
+
+
+def test_zip_extractall_loop_with_entry_size_check_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "zip_extractall.py")
+    assert findings == []
+
+
+def test_bz2_decompress_loop_with_no_size_cap_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "bz2_loop.py")
+    assert any(f.rule_id == "decompression.unbounded-stdlib-decompress" for f in findings)
+
+
+def test_bz2_decompress_loop_with_size_cap_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "bz2_loop.py")
+    assert findings == []
+
+
+def test_js_brotli_decompress_with_no_guard_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "brotli_loop.js")
+    assert any(f.rule_id == "decompression.unbounded-window-decompress" for f in findings)
+
+
+def test_js_brotli_with_large_window_set_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "brotli_loop.js")
+    assert findings == []
+
+
+def test_js_zstd_decompress_with_no_guard_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "zstd_loop.js")
+    assert any(f.rule_id == "decompression.unbounded-window-decompress" for f in findings)
+
+
+def test_js_zstd_with_running_size_guard_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "zstd_loop.js")
+    assert findings == []
