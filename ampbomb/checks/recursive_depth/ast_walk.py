@@ -306,14 +306,41 @@ def _is_early_exit(node, source: bytes) -> bool:
     return bool(_EARLY_EXIT_RE.search(_text(node, source)))
 
 
+_FLIPPED_OPERATOR = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
+
+
+def required_delta_for_termination(operator: str, wraps_call: bool) -> str | None:
+    """Which direction (`"+"` or `"-"`) the compared variable must move in
+    for `ident OP bound` to eventually flip and stop the recursion.
+
+    wraps_call=True means the call only happens while the condition holds
+    (recursion stops once it goes false): ident < bound needs ident rising
+    toward bound; ident > bound needs ident falling toward bound.
+
+    wraps_call=False means the condition is an early-exit taken before an
+    unconditional call (recursion stops once the condition fires): ident <
+    bound needs ident falling to eventually cross below it; ident > bound
+    needs ident rising to eventually cross above it - the opposite sense.
+    """
+    if operator not in ("<", "<=", ">", ">="):
+        return None
+    lt_like = operator in ("<", "<=")
+    if wraps_call:
+        return "+" if lt_like else "-"
+    return "-" if lt_like else "+"
+
+
 def find_guarding_comparisons_before(function_node, call_node, source: bytes):
-    """Yield (identifier_name, other_operand_node) for comparisons that
-    actually gate reaching `call_node` - i.e. the comparison is the
-    condition of an if-statement that either wraps the call (recursion only
-    happens inside the branch) or early-exits (return/raise/throw/break)
-    before the call is reached. A comparison that merely appears earlier in
-    the function in unrelated code (an assignment, an unused local) does not
-    count - it gates nothing."""
+    """Yield (identifier_name, other_operand_node, operator, wraps_call) for
+    comparisons that actually gate reaching `call_node` - i.e. the
+    comparison is the condition of an if-statement that either wraps the
+    call (recursion only happens inside the branch) or early-exits
+    (return/raise/throw/break) before the call is reached. A comparison that
+    merely appears earlier in the function in unrelated code (an assignment,
+    an unused local) does not count - it gates nothing. `operator` is always
+    expressed from the identifier's point of view (`ident OP other`), even
+    when the identifier was written on the right of the source comparison.
+    """
     body = function_node.child_by_field_name("body")
     if body is None:
         return
@@ -345,9 +372,9 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
             if left is None or right is None:
                 continue
             if left.type == "identifier":
-                yield _text(left, source), right
+                yield _text(left, source), right, operator, wraps_call
             if right.type == "identifier":
-                yield _text(right, source), left
+                yield _text(right, source), left, _FLIPPED_OPERATOR[operator], wraps_call
 
 
 _ALL_OPERATORS = _COMPARISON_OPERATORS | _INCREMENT_OPERATORS | _ARITHMETIC_OPERATORS
@@ -374,7 +401,16 @@ def _left_right(node):
     return None, None
 
 
-def has_increment_before(function_node, variable: str, before_byte: int, source: bytes) -> bool:
+_AUGASSIGN_DELTA = {"+=": "+", "-=": "-"}
+
+
+def has_increment_before(
+    function_node, variable: str, before_byte: int, source: bytes, expected_delta: str
+) -> bool:
+    """True if `variable` is moved specifically in `expected_delta`'s
+    direction ("+" or "-") before `before_byte`. Direction matters: a
+    guard that needs the counter rising to terminate is not satisfied by a
+    decrement, and vice versa."""
     body = function_node.child_by_field_name("body")
     if body is None:
         return False
@@ -383,7 +419,12 @@ def has_increment_before(function_node, variable: str, before_byte: int, source:
             continue
         if node.type in _AUGASSIGN_KINDS:
             left = node.child_by_field_name("left")
-            if left is not None and _text(left, source) == variable:
+            op = _operator_token(node)
+            if (
+                left is not None
+                and _text(left, source) == variable
+                and _AUGASSIGN_DELTA.get(op) == expected_delta
+            ):
                 return True
         elif node.type in _ASSIGN_KINDS:
             left = node.child_by_field_name("left")
@@ -393,7 +434,7 @@ def has_increment_before(function_node, variable: str, before_byte: int, source:
                 and right is not None
                 and _text(left, source) == variable
                 and right.type in _BINARY_KINDS
-                and _operator_token(right) in _ARITHMETIC_OPERATORS
+                and _operator_token(right) == expected_delta
             ):
                 right_left, _ = _left_right(right)
                 if right_left is not None and _text(right_left, source) == variable:
@@ -401,14 +442,14 @@ def has_increment_before(function_node, variable: str, before_byte: int, source:
     return False
 
 
-def call_argument_increments(call_node, variable: str, source: bytes) -> bool:
+def call_argument_increments(call_node, variable: str, source: bytes, expected_delta: str) -> bool:
     args_node = call_node.child_by_field_name("arguments")
     if args_node is None:
         return False
     for arg in args_node.named_children:
         if arg.type not in _BINARY_KINDS:
             continue
-        if _operator_token(arg) not in _ARITHMETIC_OPERATORS:
+        if _operator_token(arg) != expected_delta:
             continue
         left, _ = _left_right(arg)
         if left is not None and _text(left, source) == variable:
@@ -442,13 +483,40 @@ def base_case_guarded_params(function_node, before_byte: int, source: bytes) -> 
     return guarded
 
 
+_SLICE_METHOD_NAMES = {"slice", "substring", "substr"}
+
+
 def call_shrinks_param(call_node, params: set[str], source: bytes) -> bool:
+    """True if some argument is a genuine size-reducing view of a guarded
+    param - a slice/subscript on it (`items[1:]`) or a slice-style method
+    call (`items.slice(1)`). Deliberately narrower than "the param name
+    appears in the argument text": `items + [1]` also contains `items` but
+    grows the value, and must not be mistaken for a shrink."""
     args_node = call_node.child_by_field_name("arguments")
     if args_node is None:
         return False
     for arg in args_node.named_children:
-        text = _text(arg, source).strip()
-        for p in params:
-            if p in text and text != p:
+        if arg.type == "subscript":
+            value = arg.child_by_field_name("value")
+            index = arg.child_by_field_name("subscript")
+            if (
+                value is not None
+                and index is not None
+                and index.type == "slice"
+                and _text(value, source).strip() in params
+            ):
+                return True
+        elif arg.type == "call_expression":
+            func = arg.child_by_field_name("function")
+            if func is None or func.type != "member_expression":
+                continue
+            obj = func.child_by_field_name("object")
+            prop = func.child_by_field_name("property")
+            if (
+                obj is not None
+                and prop is not None
+                and _text(obj, source).strip() in params
+                and _text(prop, source) in _SLICE_METHOD_NAMES
+            ):
                 return True
     return False

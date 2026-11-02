@@ -83,6 +83,29 @@ def test_comparison_must_actually_gate_the_call_to_count_as_a_guard():
     assert findings[0].confidence == "high"
 
 
+def test_wrap_guard_moving_the_wrong_direction_is_flagged():
+    # `if depth < max_depth: recurse(depth - 1, ...)` never terminates -
+    # decreasing depth keeps satisfying "depth < max_depth" forever. A
+    # comparison and an increment existing somewhere isn't enough; the
+    # direction has to actually drive the condition to flip.
+    findings = _run(_TESTDATA / "vulnerable" / "wrong_direction_wrap.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_countdown_style_wrap_guard_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "countdown_bounded.py")
+    assert findings == []
+
+
+def test_growing_argument_is_not_mistaken_for_a_shrink():
+    # `items + [1]` contains the param name as a substring but grows the
+    # value - must not be treated like a real slice/subscript shrink.
+    findings = _run(_TESTDATA / "vulnerable" / "growing_input_fake_shrink.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
