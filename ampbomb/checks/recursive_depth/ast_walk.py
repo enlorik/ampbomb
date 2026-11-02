@@ -366,10 +366,18 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
 
     - the call sits in the if-statement's consequence (then-branch): gated
       by the condition being true, as written;
-    - the call sits in the if-statement's alternative (else-branch): gated
-      by the condition being *false* - the operator is negated so the rest
-      of the analysis still reasons about the condition that's actually
-      true when the call runs;
+    - the call sits in an elif-clause's own consequence: gated by that
+      elif's own condition being true. Unlike a chained JS `else if`,
+      tree-sitter never nests a Python elif as its own if_statement - every
+      elif_clause (and a trailing else_clause) hangs directly off the
+      original if_statement's "alternative" field, each with its own
+      condition, so each has to be matched here explicitly or its guard is
+      invisible to this walk;
+    - the call sits in the final else-branch: gated by the condition being
+      *false* - specifically the nearest preceding condition (the last
+      elif's, or the original if's when there is no elif) - the operator is
+      negated so the rest of the analysis still reasons about the condition
+      that's actually true when the call runs;
     - the call is reached unconditionally after the if-statement, whose
       consequence early-exits (return/raise/throw/break): gated by the
       condition firing before the call is ever reached.
@@ -391,25 +399,40 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
 
         condition = node.child_by_field_name("condition")
         consequence = node.child_by_field_name("consequence")
-        alternative = node.child_by_field_name("alternative")
         if condition is None:
             continue
 
-        in_consequence = consequence is not None and _contains(consequence, call_node)
-        in_alternative = alternative is not None and _contains(alternative, call_node)
+        guard_condition = None
+        wraps_call = negate = None
 
-        if in_consequence:
-            wraps_call, negate = True, False
-        elif in_alternative:
-            wraps_call, negate = True, True
-        elif node.start_byte < call_start and (
-            consequence is not None and _is_early_exit(consequence, source)
-        ):
-            wraps_call, negate = False, False
+        if consequence is not None and _contains(consequence, call_node):
+            guard_condition, wraps_call, negate = condition, True, False
         else:
-            continue
+            preceding_condition = condition
+            for alt in node.children_by_field_name("alternative"):
+                if alt.type == "elif_clause":
+                    alt_condition = alt.child_by_field_name("condition")
+                    alt_consequence = alt.child_by_field_name("consequence")
+                    if alt_consequence is not None and _contains(alt_consequence, call_node):
+                        guard_condition, wraps_call, negate = alt_condition, True, False
+                        break
+                    if alt_condition is not None:
+                        preceding_condition = alt_condition
+                elif alt.type == "else_clause":
+                    alt_body = alt.child_by_field_name("body")
+                    if alt_body is not None and _contains(alt_body, call_node):
+                        guard_condition, wraps_call, negate = preceding_condition, True, True
+                        break
 
-        for cmp_node in _walk(condition):
+        if guard_condition is None:
+            if node.start_byte < call_start and (
+                consequence is not None and _is_early_exit(consequence, source)
+            ):
+                guard_condition, wraps_call, negate = condition, False, False
+            else:
+                continue
+
+        for cmp_node in _walk(guard_condition):
             if cmp_node.type not in _BINARY_KINDS:
                 continue
             operator = _operator_token(cmp_node)

@@ -143,6 +143,33 @@ def test_recursive_call_in_else_branch_without_real_bound_is_flagged():
     assert findings[0].confidence == "high"
 
 
+def test_recursive_call_in_elif_branch_with_real_bound_is_not_flagged():
+    # `elif n < max_n: f(n + 1, max_n)` is gated by the elif's OWN
+    # condition, not the original if's. tree-sitter attaches elif_clause
+    # directly to the if_statement's "alternative" field rather than
+    # nesting it as its own if_statement, so the elif's condition has to be
+    # matched explicitly or this guard is invisible and the call reads as
+    # unconditional.
+    findings = _run(_TESTDATA / "safe" / "elif_bounded.py")
+    assert findings == []
+
+
+def test_recursive_call_in_elif_branch_wrong_direction_is_flagged():
+    # Same shape as the safe case above, but n moves away from max_n
+    # instead of toward it, so the elif's own condition never goes false.
+    findings = _run(_TESTDATA / "vulnerable" / "elif_direction_wrong.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_recursive_call_in_else_after_elif_chain_is_not_flagged():
+    # The call lives in the else of an if/elif/else chain - gated by the
+    # negation of the nearest preceding condition (the elif's), not the
+    # original if's.
+    findings = _run(_TESTDATA / "safe" / "elif_chain_else_bounded.py")
+    assert findings == []
+
+
 def test_nested_helper_guard_does_not_mask_outer_unbounded_recursion():
     # `outer` recurses into itself completely unconditionally; it just
     # happens to lexically contain `helper`, a properly-guarded nested
