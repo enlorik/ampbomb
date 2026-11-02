@@ -64,12 +64,14 @@ def _assess_guard(recursive_call, module_constants: set[str], source: bytes) -> 
     for ident, other_operand, operator, wraps_call in ast_walk.find_guarding_comparisons_before(
         function_node, call_node, source
     ):
-        expected_delta = ast_walk.required_delta_for_termination(operator, wraps_call)
-        if expected_delta is None:
+        expected_deltas = ast_walk.required_delta_for_termination(operator, wraps_call)
+        if expected_deltas is None:
             continue
-        incremented = ast_walk.has_increment_before(
-            function_node, ident, call_start, source, expected_delta
-        ) or ast_walk.call_argument_increments(call_node, ident, source, expected_delta)
+        incremented = any(
+            ast_walk.has_increment_before(function_node, ident, call_start, source, delta)
+            or ast_walk.call_argument_increments(call_node, ident, source, delta)
+            for delta in expected_deltas
+        )
         if not incremented:
             continue
         guard_found = True

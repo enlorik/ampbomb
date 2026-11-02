@@ -96,6 +96,32 @@ def _walk_own_scope(node):
         yield from _walk_own_scope(child)
 
 
+def _negated_argument(node):
+    """If `node` is a boolean negation (`not x` in Python, `!x` in JS/TS),
+    return its operand; otherwise None."""
+    if node.type == "not_operator":
+        return node.child_by_field_name("argument")
+    if node.type == "unary_expression":
+        operator = node.child_by_field_name("operator")
+        if operator is not None and _text_of_identifier(operator) == "!":
+            return node.child_by_field_name("argument")
+    return None
+
+
+def _walk_condition(node, negated=False):
+    """Like `_walk`, but tracks whether the current node sits under an odd
+    number of boolean negations (`not x` / `!x`) between it and the
+    condition's root - `not (depth < max_depth)` must flip the comparison's
+    effective operator, not be read as if the `not` weren't there."""
+    argument = _negated_argument(node)
+    if argument is not None:
+        yield from _walk_condition(argument, not negated)
+        return
+    yield node, negated
+    for child in node.children:
+        yield from _walk_condition(child, negated)
+
+
 def _text(node, source: bytes) -> str:
     return source[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
 
@@ -339,8 +365,8 @@ _FLIPPED_OPERATOR = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=
 _NEGATED_OPERATOR = {"<": ">=", ">": "<=", "<=": ">", ">=": "<", "==": "!=", "!=": "=="}
 
 
-def required_delta_for_termination(operator: str, wraps_call: bool) -> str | None:
-    """Which direction (`"+"` or `"-"`) the compared variable must move in
+def required_delta_for_termination(operator: str, wraps_call: bool) -> tuple[str, ...] | None:
+    """Which direction(s) (`"+"`, `"-"`) the compared variable must move in
     for `ident OP bound` to eventually flip and stop the recursion.
 
     wraps_call=True means the call only happens while the condition holds
@@ -351,13 +377,20 @@ def required_delta_for_termination(operator: str, wraps_call: bool) -> str | Non
     unconditional call (recursion stops once the condition fires): ident <
     bound needs ident falling to eventually cross below it; ident > bound
     needs ident rising to eventually cross above it - the opposite sense.
+
+    `==`/`!=` guards an exact-equality base case ("count up or down to a
+    bound"): depending on which side of the bound the starting value is on,
+    either direction can be the one that eventually lands on it exactly, so
+    both are accepted.
     """
+    if operator in ("==", "!="):
+        return ("+", "-")
     if operator not in ("<", "<=", ">", ">="):
         return None
     lt_like = operator in ("<", "<=")
     if wraps_call:
-        return "+" if lt_like else "-"
-    return "-" if lt_like else "+"
+        return ("+",) if lt_like else ("-",)
+    return ("-",) if lt_like else ("+",)
 
 
 def find_guarding_comparisons_before(function_node, call_node, source: bytes):
@@ -432,13 +465,13 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
             else:
                 continue
 
-        for cmp_node in _walk(guard_condition):
+        for cmp_node, locally_negated in _walk_condition(guard_condition):
             if cmp_node.type not in _BINARY_KINDS:
                 continue
             operator = _operator_token(cmp_node)
             if operator not in _COMPARISON_OPERATORS:
                 continue
-            if negate:
+            if negate != locally_negated:
                 operator = _NEGATED_OPERATOR[operator]
             left, right = _left_right(cmp_node)
             if left is None or right is None:

@@ -170,6 +170,44 @@ def test_recursive_call_in_else_after_elif_chain_is_not_flagged():
     assert findings == []
 
 
+def test_negated_comparison_guard_is_not_flagged():
+    # `if not (depth < max_depth): return` is an ordinary bounded guard
+    # written with a boolean negation around the comparison. The `not`
+    # must flip the comparison's effective operator, or the direction
+    # check reads it backwards and misses a real guard entirely.
+    findings = _run(_TESTDATA / "safe" / "negated_comparison_bounded.py")
+    assert findings == []
+
+
+def test_negated_comparison_guard_wrong_direction_is_flagged():
+    # Same shape as the safe case above, but depth moves away from
+    # max_depth instead of toward it, so it's still genuinely unbounded.
+    findings = _run(_TESTDATA / "vulnerable" / "negated_comparison_wrong_direction.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_js_negated_comparison_guard_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "negated_comparison_bounded.js")
+    assert findings == []
+
+
+def test_exact_equality_base_case_is_not_flagged():
+    # `if depth == max_depth: return` is a "count up to an exact bound"
+    # guard - `==`/`!=` must be recognized as a guard operator, not
+    # silently skipped the way they used to be.
+    findings = _run(_TESTDATA / "safe" / "exact_equality_bounded.py")
+    assert findings == []
+
+
+def test_exact_equality_without_any_increment_is_flagged():
+    # Same `==` guard, but depth is never actually moved, so the base
+    # case can never be reached - genuinely unbounded.
+    findings = _run(_TESTDATA / "vulnerable" / "exact_equality_no_increment.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_nested_helper_guard_does_not_mask_outer_unbounded_recursion():
     # `outer` recurses into itself completely unconditionally; it just
     # happens to lexically contain `helper`, a properly-guarded nested
