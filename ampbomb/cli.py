@@ -27,6 +27,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="output format",
     )
     scan_parser.add_argument("--output", help="write output to this file instead of stdout")
+    scan_parser.add_argument(
+        "--experimental-recursive-depth",
+        dest="experimental_recursive_depth",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="run the recursive-depth check (heuristic, higher false-positive risk)",
+    )
 
     return parser
 
@@ -47,8 +54,10 @@ def _run_scan(args: argparse.Namespace) -> int:
         print("scanning a --org or --repo is not implemented yet", file=sys.stderr)
         return 1
 
+    exclude_checks = frozenset() if args.experimental_recursive_depth else frozenset({"recursive-depth"})
+
     try:
-        findings = scan(Path(args.path))
+        findings = scan(Path(args.path), exclude_checks=exclude_checks)
     except FileNotFoundError as e:
         print(str(e), file=sys.stderr)
         return 1
