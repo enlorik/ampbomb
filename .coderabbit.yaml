@@ -1,0 +1,8 @@
+reviews:
+  path_instructions:
+    - path: "ampbomb/checks/**"
+      instructions: >
+        These checks are heuristic, static-analysis-only detectors. Any finding they produce
+        is a candidate, not a proven vulnerability. Review comments and docstrings must carry
+        an explicit confidence tier (e.g. high/low) alongside any finding — never describe a
+        heuristic match with a bare "VULNERABLE" label without that tier attached.
