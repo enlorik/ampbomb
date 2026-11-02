@@ -40,8 +40,8 @@ class RecursiveDepthCheck(Check):
                 Finding(
                     rule_id=_RULE_ID,
                     message=(
-                        f"recursive call from '{recursive_call.caller}' to "
-                        f"'{recursive_call.callee}' with no confirmed depth guard"
+                        f"recursive call from '{recursive_call.caller_display}' to "
+                        f"'{recursive_call.callee_display}' with no confirmed depth guard"
                     ),
                     severity=self.severity,
                     file_path=str(file_path),
@@ -61,8 +61,8 @@ def _assess_guard(recursive_call, module_constants: set[str], source: bytes) -> 
 
     guard_found = False
     guard_confirmed = False
-    for ident, other_operand in ast_walk.find_comparisons_before(
-        function_node, call_start, source
+    for ident, other_operand in ast_walk.find_guarding_comparisons_before(
+        function_node, call_node, source
     ):
         incremented = ast_walk.has_increment_before(
             function_node, ident, call_start, source

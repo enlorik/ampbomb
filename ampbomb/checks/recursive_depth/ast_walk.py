@@ -10,6 +10,7 @@ _PY_LANGUAGE = tree_sitter.Language(tspython.language())
 _JS_LANGUAGE = tree_sitter.Language(tsjavascript.language())
 
 _FUNCTION_KINDS = {"function_definition", "function_declaration", "method_definition"}
+_CLASS_KINDS = {"class_definition", "class_declaration"}
 _CALL_KINDS = {"call", "call_expression"}
 _COMPARISON_OPERATORS = {"<", ">", "<=", ">=", "==", "!="}
 _INCREMENT_OPERATORS = {"+=", "-="}
@@ -20,17 +21,23 @@ _ASSIGN_KINDS = {"assignment", "assignment_expression"}
 _AUGASSIGN_KINDS = {"augmented_assignment", "augmented_assignment_expression"}
 _DEFAULT_PARAM_KINDS = {"default_parameter", "assignment_pattern"}
 _DECLARATOR_KINDS = {"variable_declarator"}
+_SELF_RECEIVER_NAMES = {"self", "this"}
+_EARLY_EXIT_RE = re.compile(r"(?i)\b(return|raise|throw|break)\b")
 
 _EMPTY_CHECK_RE = re.compile(
     r"(?i)(^not\s+{p}$)|(^!\s*{p}$)|(len\(\s*{p}\s*\)\s*==\s*0)|"
     r"({p}\.length\s*===?\s*0)|({p}\s*==\s*(\[\]|\"\"|''|none|null))"
 )
 
+# A function is identified by (enclosing class name or None, function name),
+# so that same-named methods on different classes in one file don't collide.
+FunctionKey = tuple[str | None, str]
+
 
 @dataclass
 class RecursiveCall:
-    caller: str
-    callee: str
+    caller_display: str
+    callee_display: str
     call_node: object
     function_node: object
 
@@ -70,38 +77,81 @@ def _text(node, source: bytes) -> str:
     return source[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
 
 
-def find_function_defs(root) -> dict[str, object]:
-    functions: dict[str, object] = {}
+def _text_of_identifier(node) -> str:
+    return node.text.decode("utf-8", errors="ignore") if node.text else ""
+
+
+def _contains(ancestor, node) -> bool:
+    return ancestor.start_byte <= node.start_byte and node.end_byte <= ancestor.end_byte
+
+
+def _enclosing_class_name(node) -> str | None:
+    current = node.parent
+    while current is not None:
+        if current.type in _CLASS_KINDS:
+            name_node = current.child_by_field_name("name")
+            if name_node is not None:
+                return _text_of_identifier(name_node)
+            return None
+        current = current.parent
+    return None
+
+
+def _display_name(key: FunctionKey) -> str:
+    scope, name = key
+    return f"{scope}.{name}" if scope else name
+
+
+def find_function_defs(root) -> dict[FunctionKey, object]:
+    functions: dict[FunctionKey, object] = {}
     for node in _walk(root):
         if node.type not in _FUNCTION_KINDS:
             continue
         name_node = node.child_by_field_name("name")
         if name_node is None:
             continue
-        functions[_text_of_identifier(name_node)] = node
+        key = (_enclosing_class_name(node), _text_of_identifier(name_node))
+        functions[key] = node
     return functions
 
 
-def _text_of_identifier(node) -> str:
-    return node.text.decode("utf-8", errors="ignore") if node.text else ""
-
-
-def _callee_name(func_node) -> str | None:
+def _resolve_callee_key(
+    func_node, caller_scope: str | None, functions: dict[FunctionKey, object]
+) -> FunctionKey | None:
     if func_node.type == "identifier":
-        return _text_of_identifier(func_node)
+        name = _text_of_identifier(func_node)
+        # A bare call resolves to a module-level function by that name, or
+        # (for calls made from inside a method without an explicit receiver,
+        # which Python/JS don't actually allow for same-class methods, but
+        # keeping this permissive costs nothing) a sibling in the same class.
+        if (None, name) in functions:
+            return (None, name)
+        if caller_scope is not None and (caller_scope, name) in functions:
+            return (caller_scope, name)
+        return None
     if func_node.type in ("attribute", "member_expression"):
-        # self.parse_expression(...) / this.parseExpression(...): a method
-        # calling itself (or a sibling method) through a receiver, not a
-        # bare name - still a real recursive call for our purposes.
+        obj = func_node.child_by_field_name("object")
         prop = func_node.child_by_field_name("attribute") or func_node.child_by_field_name(
             "property"
         )
-        if prop is not None and prop.type == "identifier":
-            return _text_of_identifier(prop)
+        if prop is None or prop.type != "identifier":
+            return None
+        name = _text_of_identifier(prop)
+        obj_text = _text_of_identifier(obj) if obj is not None else None
+        # Only resolve self.foo()/this.foo() - calls through any other
+        # receiver are ambiguous (could be any object with a same-named
+        # method) and we'd rather miss them than misattribute a call.
+        if obj_text in _SELF_RECEIVER_NAMES and caller_scope is not None:
+            key = (caller_scope, name)
+            if key in functions:
+                return key
+        return None
     return None
 
 
-def find_call_sites(function_node, known_names: set[str]) -> list[tuple[str, object]]:
+def find_call_sites(
+    function_node, caller_scope: str | None, functions: dict[FunctionKey, object]
+) -> list[tuple[FunctionKey, object]]:
     body = function_node.child_by_field_name("body")
     if body is None:
         return []
@@ -112,9 +162,9 @@ def find_call_sites(function_node, known_names: set[str]) -> list[tuple[str, obj
         func = node.child_by_field_name("function")
         if func is None:
             continue
-        name = _callee_name(func)
-        if name in known_names:
-            results.append((name, node))
+        key = _resolve_callee_key(func, caller_scope, functions)
+        if key is not None:
+            results.append((key, node))
     return results
 
 
@@ -124,12 +174,11 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
     enumerating every simple cycle, which is exponential on dense call
     graphs (a file where many functions all call each other)."""
     functions = find_function_defs(root)
-    names = set(functions)
-    call_edges: dict[str, list[tuple[str, object]]] = {
-        name: find_call_sites(node, names) for name, node in functions.items()
+    call_edges: dict[FunctionKey, list[tuple[FunctionKey, object]]] = {
+        key: find_call_sites(node, key[0], functions) for key, node in functions.items()
     }
 
-    scc_id = _tarjan_scc({name: [callee for callee, _ in edges] for name, edges in call_edges.items()})
+    scc_id = _tarjan_scc({key: [callee for callee, _ in edges] for key, edges in call_edges.items()})
 
     recursive_calls: list[RecursiveCall] = []
     for caller, edges in call_edges.items():
@@ -139,8 +188,8 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
             if is_self_loop or same_scc:
                 recursive_calls.append(
                     RecursiveCall(
-                        caller=caller,
-                        callee=callee,
+                        caller_display=_display_name(caller),
+                        callee_display=_display_name(callee),
                         call_node=call_node,
                         function_node=functions[caller],
                     )
@@ -148,18 +197,18 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
     return recursive_calls
 
 
-def _tarjan_scc(graph: dict[str, list[str]]) -> dict[str, int]:
+def _tarjan_scc(graph: dict) -> dict:
     """Standard Tarjan's strongly-connected-components algorithm, run
     iteratively to avoid Python recursion-depth limits on files with many
-    functions. Returns name -> scc id; functions in a singleton SCC with no
-    self-loop (i.e. not actually part of any cycle) get their own unique id
-    and will never match another function's id."""
+    functions. Returns node -> scc id; a node in a singleton SCC with no
+    self-loop (i.e. not actually part of any cycle) gets its own unique id
+    and will never match another node's id."""
     index_counter = [0]
-    index: dict[str, int] = {}
-    lowlink: dict[str, int] = {}
-    on_stack: dict[str, bool] = {}
-    stack: list[str] = []
-    scc_id: dict[str, int] = {}
+    index: dict = {}
+    lowlink: dict = {}
+    on_stack: dict = {}
+    stack: list = []
+    scc_id: dict = {}
     next_scc_id = [0]
 
     for start in graph:
@@ -167,7 +216,7 @@ def _tarjan_scc(graph: dict[str, list[str]]) -> dict[str, int]:
             continue
         # (node, iterator-position-in-neighbors) work stack for an iterative
         # Tarjan so one huge call graph can't blow the Python call stack.
-        work: list[tuple[str, int]] = [(start, 0)]
+        work: list = [(start, 0)]
         while work:
             node, i = work[-1]
             if i == 0:
@@ -253,27 +302,52 @@ def module_level_numeric_constants(root, source: bytes) -> set[str]:
     return names
 
 
-def find_comparisons_before(function_node, before_byte: int, source: bytes):
-    """Yield (identifier_name, other_operand_node) for comparisons in the
-    function body that start before `before_byte`."""
+def _is_early_exit(node, source: bytes) -> bool:
+    return bool(_EARLY_EXIT_RE.search(_text(node, source)))
+
+
+def find_guarding_comparisons_before(function_node, call_node, source: bytes):
+    """Yield (identifier_name, other_operand_node) for comparisons that
+    actually gate reaching `call_node` - i.e. the comparison is the
+    condition of an if-statement that either wraps the call (recursion only
+    happens inside the branch) or early-exits (return/raise/throw/break)
+    before the call is reached. A comparison that merely appears earlier in
+    the function in unrelated code (an assignment, an unused local) does not
+    count - it gates nothing."""
     body = function_node.child_by_field_name("body")
     if body is None:
         return
+    call_start = call_node.start_byte
+
     for node in _walk(body):
-        if node.start_byte >= before_byte:
+        if node.type != "if_statement":
             continue
-        if node.type not in _BINARY_KINDS:
+        wraps_call = _contains(node, call_node)
+        if not wraps_call and node.start_byte >= call_start:
             continue
-        operator = _operator_token(node)
-        if operator not in _COMPARISON_OPERATORS:
+
+        condition = node.child_by_field_name("condition")
+        consequence = node.child_by_field_name("consequence")
+        if condition is None:
             continue
-        left, right = _left_right(node)
-        if left is None or right is None:
-            continue
-        if left.type == "identifier":
-            yield _text(left, source), right
-        if right.type == "identifier":
-            yield _text(right, source), left
+
+        if not wraps_call:
+            if consequence is None or not _is_early_exit(consequence, source):
+                continue
+
+        for cmp_node in _walk(condition):
+            if cmp_node.type not in _BINARY_KINDS:
+                continue
+            operator = _operator_token(cmp_node)
+            if operator not in _COMPARISON_OPERATORS:
+                continue
+            left, right = _left_right(cmp_node)
+            if left is None or right is None:
+                continue
+            if left.type == "identifier":
+                yield _text(left, source), right
+            if right.type == "identifier":
+                yield _text(right, source), left
 
 
 _ALL_OPERATORS = _COMPARISON_OPERATORS | _INCREMENT_OPERATORS | _ARITHMETIC_OPERATORS
@@ -358,10 +432,7 @@ def base_case_guarded_params(function_node, before_byte: int, source: bytes) -> 
         consequence = node.child_by_field_name("consequence")
         if condition is None or consequence is None:
             continue
-        consequence_text = _text(consequence, source)
-        if "return" not in consequence_text and "raise" not in consequence_text and (
-            "throw" not in consequence_text
-        ):
+        if not _is_early_exit(consequence, source):
             continue
         condition_text = _text(condition, source).strip().strip("()").strip()
         for p in params:

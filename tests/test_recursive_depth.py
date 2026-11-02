@@ -66,6 +66,23 @@ def test_method_based_self_recursion_is_flagged():
     assert findings[0].confidence == "high"
 
 
+def test_same_named_methods_on_different_classes_do_not_collide():
+    findings = _run(_TESTDATA / "vulnerable" / "same_named_methods.py")
+    assert len(findings) == 1
+    assert "A.handle" in findings[0].message
+    assert "B.handle" not in findings[0].message
+
+
+def test_comparison_must_actually_gate_the_call_to_count_as_a_guard():
+    # `is_shallow = depth < 10` is a comparison that exists textually before
+    # the call, but it's a dead local that gates nothing - the recursion is
+    # unconditional. Must still be flagged, not waved through just because a
+    # comparison involving `depth` appears somewhere earlier in the body.
+    findings = _run(_TESTDATA / "vulnerable" / "non_gating_comparison.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
