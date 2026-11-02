@@ -1,9 +1,16 @@
 import re
-import threading
+import subprocess
+import sys
 from dataclasses import dataclass
 
 TIMEOUT_SECONDS = 1.5
 TEST_N = 5000
+
+# A catastrophic match holds the GIL for its entire duration (CPython's re
+# engine never yields it), so a thread racing it against a timer never gets
+# scheduled to notice the timeout. Running the match in a subprocess is what
+# actually lets us enforce a hard, killable timeout.
+_WORKER = "import re, sys; re.search(sys.argv[1], sys.argv[2])"
 
 
 @dataclass
@@ -28,30 +35,29 @@ def _attack_shapes(n: int) -> dict[str, str]:
     }
 
 
-def _time_match(compiled: re.Pattern, text: str, timeout: float) -> bool:
-    done = threading.Event()
-
-    def _run():
-        try:
-            compiled.search(text)
-        finally:
-            done.set()
-
-    thread = threading.Thread(target=_run, daemon=True)
-    thread.start()
-    return not done.wait(timeout=timeout)
+def _times_out(pattern: str, text: str, timeout: float) -> bool:
+    try:
+        subprocess.run(
+            [sys.executable, "-c", _WORKER, pattern, text],
+            timeout=timeout,
+            capture_output=True,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return True
+    return False
 
 
 def check_pattern(
     pattern: str, timeout: float = TIMEOUT_SECONDS, n: int = TEST_N
 ) -> TimingResult:
     try:
-        compiled = re.compile(pattern)
+        re.compile(pattern)
     except re.error:
         return TimingResult(vulnerable=False, attack_string=None)
 
     for shape_name, text in _attack_shapes(n).items():
-        if _time_match(compiled, text, timeout):
+        if _times_out(pattern, text, timeout):
             return TimingResult(vulnerable=True, attack_string=text, shape=shape_name)
 
     return TimingResult(vulnerable=False, attack_string=None)
