@@ -1,5 +1,7 @@
 from pathlib import Path
 
+import yaml
+
 from ampbomb.checks.yaml_bomb.check import YamlBombCheck
 
 _TESTDATA = Path(__file__).parent.parent / "testdata" / "yaml_bomb"
@@ -49,6 +51,18 @@ def test_fake_comment_guard_does_not_suppress_the_call():
 def test_unrelated_load_function_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "unrelated_load_function.py")
     assert findings == []
+
+
+def test_billion_laughs_fixture_expands_via_shared_aliases_not_copies():
+    data = yaml.safe_load((_TESTDATA / "vulnerable" / "billion_laughs.yaml").read_text())
+    # SafeLoader parses this instantly because every alias is the *same*
+    # Python object, not a copy - that's exactly why it doesn't block the
+    # bomb: anything that walks the structure without alias-aware dedup
+    # (toJSON, deep copy, naive recursion) revisits that one object 9**8
+    # times and explodes, even though yaml.safe_load() itself stays cheap.
+    assert data["b"][0] is data["a"]
+    assert data["i"][0] is data["h"]
+    assert len(data["a"]) == 9
 
 
 def test_custom_loader_with_alias_count_guard_is_not_flagged():
