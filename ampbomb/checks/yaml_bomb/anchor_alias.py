@@ -6,8 +6,18 @@ from ampbomb.checks.base import Finding
 
 _RULE_ID = "yaml-bomb.unbounded-anchor-alias-expansion"
 
-_YAML_CALL_NAMES = {"load", "safe_load", "load_all"}
-_ALIAS_GUARD_RE = re.compile(r"(?i)alias|anchor")
+_YAML_CALL_NAMES = {
+    "load",
+    "safe_load",
+    "load_all",
+    "safe_load_all",
+    "full_load",
+    "full_load_all",
+    "unsafe_load",
+    "unsafe_load_all",
+}
+_ALIAS_NAME_RE = re.compile(r"(?i)alias|anchor")
+_BOUND_NAME_RE = re.compile(r"(?i)max|limit|cap")
 
 _JS_CALL_RE = re.compile(r"(?i)\byaml\.load\s*\(")
 
@@ -28,7 +38,7 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     except (SyntaxError, OSError):
         return []
 
-    guarded_class_names = _guarded_loader_class_names(tree, source)
+    guarded_class_names = _guarded_loader_class_names(tree)
 
     findings = []
     for call_node in _find_yaml_calls(tree):
@@ -71,6 +81,7 @@ def _analyze_js(file_path: Path) -> list[Finding]:
 
 
 def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
+    imported_yaml_names = _imported_yaml_names(tree)
     results = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -79,14 +90,29 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
         if isinstance(func, ast.Attribute) and func.attr in _YAML_CALL_NAMES:
             if isinstance(func.value, ast.Name) and func.value.id == "yaml":
                 results.append(node)
-        elif isinstance(func, ast.Name) and func.id in _YAML_CALL_NAMES:
+        elif isinstance(func, ast.Name) and func.id in imported_yaml_names:
             results.append(node)
     return results
 
 
-def _guarded_loader_class_names(tree: ast.AST, source: str) -> set[str]:
+def _imported_yaml_names(tree: ast.AST) -> set[str]:
+    """Local names bound to yaml.<load-like> via `from yaml import ...`, so a
+    bare call like `safe_load(...)` isn't confused with an unrelated same-named
+    helper (e.g. a local `load()` wrapping pickle.load)."""
+    names = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.module != "yaml":
+            continue
+        for alias in node.names:
+            if alias.name in _YAML_CALL_NAMES:
+                names.add(alias.asname or alias.name)
+    return names
+
+
+def _guarded_loader_class_names(tree: ast.AST) -> set[str]:
     """Names of classes that subclass a *Loader and override construct_yaml_map
-    with a check that references alias/anchor counting and enforces a bound."""
+    with a comparison that both references an alias/anchor-named value and
+    enforces a numeric or max/limit/cap-named bound on it."""
     guarded = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef):
@@ -96,12 +122,26 @@ def _guarded_loader_class_names(tree: ast.AST, source: str) -> set[str]:
         for item in node.body:
             if not isinstance(item, ast.FunctionDef) or item.name != "construct_yaml_map":
                 continue
-            method_source = ast.get_source_segment(source, item) or ""
-            has_alias_hint = bool(_ALIAS_GUARD_RE.search(method_source))
-            has_count_guard = any(isinstance(n, ast.Compare) for n in ast.walk(item))
-            if has_alias_hint and has_count_guard:
+            if _method_enforces_alias_bound(item):
                 guarded.add(node.name)
     return guarded
+
+
+def _method_enforces_alias_bound(method: ast.FunctionDef) -> bool:
+    for node in ast.walk(method):
+        if not isinstance(node, ast.Compare):
+            continue
+        operands = [node.left, *node.comparators]
+        names = [_name_of(operand) for operand in operands]
+        has_alias_name = any(name and _ALIAS_NAME_RE.search(name) for name in names)
+        has_numeric_bound = any(
+            isinstance(operand, ast.Constant) and isinstance(operand.value, (int, float))
+            for operand in operands
+        )
+        has_named_bound = any(name and _BOUND_NAME_RE.search(name) for name in names)
+        if has_alias_name and (has_numeric_bound or has_named_bound):
+            return True
+    return False
 
 
 def _call_uses_guarded_loader(call_node: ast.Call, guarded_class_names: set[str]) -> bool:

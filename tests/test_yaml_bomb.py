@@ -36,6 +36,21 @@ def test_mixed_guarded_and_unguarded_call_flags_only_the_unguarded_one():
     assert findings[0].line == 19
 
 
+def test_full_load_and_unsafe_load_are_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "full_and_unsafe_load.py")
+    assert len(findings) == 2
+
+
+def test_fake_comment_guard_does_not_suppress_the_call():
+    findings = _run(_TESTDATA / "vulnerable" / "fake_comment_guard.py")
+    assert len(findings) == 1
+
+
+def test_unrelated_load_function_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "unrelated_load_function.py")
+    assert findings == []
+
+
 def test_custom_loader_with_alias_count_guard_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "guarded_loader.py")
     assert findings == []
