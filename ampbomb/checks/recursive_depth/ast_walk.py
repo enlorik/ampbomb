@@ -73,6 +73,20 @@ def _walk(node):
         yield from _walk(child)
 
 
+def _walk_own_scope(node):
+    """Like _walk, but doesn't descend into nested function or class
+    bodies. Used when scanning *this* function's own body for guards,
+    increments, or call sites: a nested helper's unrelated `if`/counter
+    (or a locally-defined class's methods) must not be mistaken for a guard
+    on the outer function's recursion - each nested def is discovered and
+    analyzed separately as its own entry by find_function_defs."""
+    yield node
+    for child in node.children:
+        if child.type in _FUNCTION_KINDS or child.type in _CLASS_KINDS:
+            continue
+        yield from _walk_own_scope(child)
+
+
 def _text(node, source: bytes) -> str:
     return source[node.start_byte : node.end_byte].decode("utf-8", errors="ignore")
 
@@ -156,7 +170,7 @@ def find_call_sites(
     if body is None:
         return []
     results = []
-    for node in _walk(body):
+    for node in _walk_own_scope(body):
         if node.type not in _CALL_KINDS:
             continue
         func = node.child_by_field_name("function")
@@ -356,7 +370,7 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
         return
     call_start = call_node.start_byte
 
-    for node in _walk(body):
+    for node in _walk_own_scope(body):
         if node.type != "if_statement":
             continue
 
@@ -434,7 +448,7 @@ def has_increment_before(
     body = function_node.child_by_field_name("body")
     if body is None:
         return False
-    for node in _walk(body):
+    for node in _walk_own_scope(body):
         if node.start_byte >= before_byte:
             continue
         if node.type in _AUGASSIGN_KINDS:
@@ -486,7 +500,7 @@ def base_case_guarded_params(function_node, before_byte: int, source: bytes) -> 
         return set()
 
     guarded = set()
-    for node in _walk(body):
+    for node in _walk_own_scope(body):
         if node.start_byte >= before_byte or node.type != "if_statement":
             continue
         condition = node.child_by_field_name("condition")

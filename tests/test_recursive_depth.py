@@ -123,6 +123,19 @@ def test_recursive_call_in_else_branch_without_real_bound_is_flagged():
     assert findings[0].confidence == "high"
 
 
+def test_nested_helper_guard_does_not_mask_outer_unbounded_recursion():
+    # `outer` recurses into itself completely unconditionally; it just
+    # happens to lexically contain `helper`, a properly-guarded nested
+    # function. Guard/increment detection must stay scoped to the function
+    # actually being analyzed, or helper's unrelated counter gets mistaken
+    # for a guard on outer's call.
+    findings = _run(_TESTDATA / "vulnerable" / "nested_helper_scope_leak.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+    assert "outer" in findings[0].message
+    assert "helper" not in findings[0].message
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
