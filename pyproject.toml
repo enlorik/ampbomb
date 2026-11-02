@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ampbomb"
+version = "0.1.0"
+description = "CI scanner for algorithmic-complexity DoS bugs: ReDoS, decompression bombs, YAML billion-laughs, recursive-depth blowups"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+ampbomb = "ampbomb.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ampbomb*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
