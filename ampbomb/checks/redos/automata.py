@@ -47,12 +47,22 @@ def check_pattern(pattern: str, timeout: float = DEFAULT_TIMEOUT) -> AutomataRes
     if not _VENDOR_BIN.exists():
         raise AutomataUnavailable(f"vendored redos-detector not found at {_VENDOR_BIN}")
 
+    # redos-detector treats an unanchored pattern as "could match starting
+    # anywhere" by downgrading it to a `[^]*?` + pattern search. That
+    # downgrade models the any-position prefix as ambiguous with whatever the
+    # pattern itself can match, which produces false "infinite score"
+    # verdicts for perfectly ordinary nested-quantifier-with-disjoint-
+    # separator patterns like `(\d+-)+\d+` — confirmed safe (sub-millisecond
+    # on adversarial input) against the real engine, but flagged unsafe at
+    # any maxScore because the downgraded prefix, not the pattern, is what's
+    # ambiguous. Anchoring at `^` ourselves skips that downgrade entirely and
+    # scores the pattern's own structure, which still correctly flags
+    # genuine cases like `(a+)+$`.
+    anchored = pattern if pattern.startswith("^") else f"^(?:{pattern})"
+
     try:
         proc = subprocess.run(
-            # --maxScore 1 is enough to prove a pattern is unsafe and gives
-            # us at least one trail to build an attack string from, without
-            # redos-detector dumping every ambiguous path it can find.
-            [node, str(_VENDOR_BIN), "check", "--json", "--maxScore", "1", pattern],
+            [node, str(_VENDOR_BIN), "check", "--json", anchored],
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -63,15 +73,24 @@ def check_pattern(pattern: str, timeout: float = DEFAULT_TIMEOUT) -> AutomataRes
 
     stdout = proc.stdout.strip()
     if not stdout:
-        # redos-detector couldn't make sense of this particular pattern
-        # (e.g. invalid regex syntax). That's a per-pattern issue, not an
-        # environment failure, so we don't raise AutomataUnavailable here.
-        return AutomataResult(vulnerable=False, attack_string=None)
+        # Most likely the pattern itself is invalid regex syntax and
+        # redos-detector couldn't parse it at all. timing.py's re.compile()
+        # will hit the same wall and correctly call it not vulnerable, so
+        # routing this through the same fallback as a hard automata failure
+        # gets the right answer either way.
+        raise AutomataUnavailable(f"redos-detector produced no output for: {pattern!r}")
 
     try:
         data = json.loads(stdout)
-    except json.JSONDecodeError:
-        return AutomataResult(vulnerable=False, attack_string=None)
+    except json.JSONDecodeError as exc:
+        # The trail dump got cut off mid-JSON (large/pathological patterns
+        # can produce more trail data than is safe to buffer). Treating this
+        # as "safe" would be a silent false negative on exactly the patterns
+        # most likely to be genuinely dangerous, so defer to the timing
+        # fallback instead, which measures the real thing directly.
+        raise AutomataUnavailable(
+            f"redos-detector output could not be parsed for: {pattern!r}"
+        ) from exc
 
     vulnerable = not data.get("safe", True)
     attack_string = _synthesize_attack_string(stdout) if vulnerable else None
