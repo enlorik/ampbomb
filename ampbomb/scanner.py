@@ -10,6 +10,9 @@ MAX_FILE_SIZE = 200 * 1024 * 1024
 
 def scan(root: Path) -> list[Finding]:
     root = Path(root)
+    if not root.exists():
+        raise FileNotFoundError(f"scan path does not exist: {root}")
+
     checks = [check_cls() for check_cls in CHECK_REGISTRY]
     findings: list[Finding] = []
 

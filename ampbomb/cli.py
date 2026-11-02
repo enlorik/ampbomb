@@ -47,7 +47,12 @@ def _run_scan(args: argparse.Namespace) -> int:
         print("scanning a --org or --repo is not implemented yet", file=sys.stderr)
         return 1
 
-    findings = scan(Path(args.path))
+    try:
+        findings = scan(Path(args.path))
+    except FileNotFoundError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+
     output_text = _FORMATTERS[args.format](findings)
 
     if args.output:
