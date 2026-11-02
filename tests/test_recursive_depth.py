@@ -253,6 +253,47 @@ def test_guard_with_non_exhaustive_nested_consequence_is_still_flagged():
     assert findings[0].confidence == "high"
 
 
+def test_and_guard_in_early_exit_with_untouched_conjunct_is_flagged():
+    # `if n > max_n and flag: return` only exits once BOTH operands are
+    # true; `flag` defaults to False and is never set, so the AND can
+    # never fire regardless of how `n` moves. Treating `n > max_n` as
+    # sufficient on its own - ignoring that AND requires every operand - is
+    # exactly the kind of guard this check exists to see through.
+    findings = _run(_TESTDATA / "vulnerable" / "and_guard_with_untouched_conjunct.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_or_wrap_guard_with_always_true_disjunct_is_flagged():
+    # `if n < max_n or always_true: recurse()` keeps recursing as long as
+    # EITHER operand holds; `always_true` defaults to True and is never
+    # changed, so the OR never goes false no matter how `n` moves. `n <
+    # max_n` terminating on its own isn't enough when it's OR'd with
+    # something that never does.
+    findings = _run(_TESTDATA / "vulnerable" / "or_wrap_with_always_true_disjunct.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_and_early_exit_guard_is_not_flagged_when_both_bounds_confirmed():
+    # Mirror of the AND vulnerable case above: here both conjuncts are
+    # real, confirmed, direction-correct guards, so the AND is genuinely
+    # guaranteed to eventually fire (both `n` and `m` climb past their
+    # bounds). AND under an early-exit needs every operand to hold - and
+    # here every operand actually does.
+    findings = _run(_TESTDATA / "safe" / "and_early_exit_both_bounds_confirmed.py")
+    assert findings == []
+
+
+def test_or_wrap_guard_is_not_flagged_when_both_bounds_confirmed():
+    # Mirror of the OR vulnerable case above: an OR that wraps the call
+    # only stops once every disjunct goes false, and here both `n < max_n`
+    # and `m < max_m` are real, confirmed, direction-correct guards that
+    # both eventually go false.
+    findings = _run(_TESTDATA / "safe" / "or_wrap_both_bounds_confirmed.py")
+    assert findings == []
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle

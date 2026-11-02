@@ -55,42 +55,19 @@ class RecursiveDepthCheck(Check):
 def _assess_guard(recursive_call, module_constants: set[str], source: bytes) -> str | None:
     function_node = recursive_call.function_node
     call_node = recursive_call.call_node
-    call_start = call_node.start_byte
 
     param_defaults = ast_walk.parameter_names_with_numeric_defaults(function_node, source)
+    result = ast_walk.evaluate_guard(function_node, call_node, source, module_constants, param_defaults)
 
-    guard_found = False
-    guard_confirmed = False
-    for ident, other_operand, operator, wraps_call in ast_walk.find_guarding_comparisons_before(
-        function_node, call_node, source
-    ):
-        expected_deltas = ast_walk.required_delta_for_termination(operator, wraps_call)
-        if expected_deltas is None:
-            continue
-        incremented = any(
-            ast_walk.has_increment_before(function_node, ident, call_start, source, delta)
-            or ast_walk.call_argument_increments(call_node, ident, source, delta)
-            for delta in expected_deltas
-        )
-        if not incremented:
-            continue
-        guard_found = True
-        other_name = other_operand.text.decode() if other_operand.text else ""
-        bound_confirmed = (
-            other_operand.type in ("integer", "float", "number")
-            or param_defaults.get(other_name) is True
-            or other_name in module_constants
-        )
-        if bound_confirmed:
-            guard_confirmed = True
-
-    if guard_confirmed:
+    if result == "confirmed":
         return None
 
-    base_case_params = ast_walk.base_case_guarded_params(function_node, call_start, source)
+    base_case_params = ast_walk.base_case_guarded_params(
+        function_node, call_node.start_byte, source
+    )
     if base_case_params and ast_walk.call_shrinks_param(call_node, base_case_params, source):
         return None
 
-    if guard_found:
+    if result == "found":
         return "low"
     return "high"

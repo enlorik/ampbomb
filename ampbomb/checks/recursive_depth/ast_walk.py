@@ -17,6 +17,8 @@ _CALL_KINDS = {"call", "call_expression"}
 _COMPARISON_OPERATORS = {"<", ">", "<=", ">=", "==", "!="}
 _INCREMENT_OPERATORS = {"+=", "-="}
 _ARITHMETIC_OPERATORS = {"+", "-"}
+_AND_OPERATORS = {"and", "&&"}
+_OR_OPERATORS = {"or", "||"}
 _NUMBER_KINDS = {"integer", "float", "number"}
 _BINARY_KINDS = {"comparison_operator", "binary_expression", "binary_operator"}
 _ASSIGN_KINDS = {"assignment", "assignment_expression"}
@@ -107,20 +109,6 @@ def _negated_argument(node):
         if operator is not None and _text_of_identifier(operator) == "!":
             return node.child_by_field_name("argument")
     return None
-
-
-def _walk_condition(node, negated=False):
-    """Like `_walk`, but tracks whether the current node sits under an odd
-    number of boolean negations (`not x` / `!x`) between it and the
-    condition's root - `not (depth < max_depth)` must flip the comparison's
-    effective operator, not be read as if the `not` weren't there."""
-    argument = _negated_argument(node)
-    if argument is not None:
-        yield from _walk_condition(argument, not negated)
-        return
-    yield node, negated
-    for child in node.children:
-        yield from _walk_condition(child, negated)
 
 
 def _text(node, source: bytes) -> str:
@@ -450,9 +438,9 @@ def _is_sibling_guard_before_call(node, path_blocks) -> bool:
     )
 
 
-def find_guarding_comparisons_before(function_node, call_node, source: bytes):
-    """Yield (identifier_name, other_operand_node, operator, wraps_call) for
-    comparisons that actually gate reaching `call_node`:
+def _find_guard_sites(function_node, call_node, source: bytes):
+    """Yield (condition_node, wraps_call, negate) for each if-statement that
+    actually gates reaching `call_node`:
 
     - the call sits in the if-statement's consequence (then-branch): gated
       by the condition being true, as written;
@@ -465,9 +453,9 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
       invisible to this walk;
     - the call sits in the final else-branch: gated by the condition being
       *false* - specifically the nearest preceding condition (the last
-      elif's, or the original if's when there is no elif) - the operator is
-      negated so the rest of the analysis still reasons about the condition
-      that's actually true when the call runs;
+      elif's, or the original if's when there is no elif) - `negate` is set
+      so the rest of the analysis reasons about the condition that's
+      actually true when the call runs;
     - the call is reached unconditionally after the if-statement, whose
       consequence early-exits (return/raise/throw/break): gated by the
       condition firing before the call is ever reached - but only when the
@@ -477,11 +465,9 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
       the call (and its consequence's early exit is itself conditional on
       whatever encloses it) and must not be mistaken for a guard.
 
-    A comparison that merely appears earlier in the function in unrelated
+    A condition that merely appears earlier in the function in unrelated
     code (an assignment, an unused local, a sibling statement) does not
-    count - it gates nothing. `operator` is always expressed from the
-    identifier's point of view (`ident OP other`), even when the identifier
-    was written on the right of the source comparison.
+    count - it gates nothing.
     """
     body = function_node.child_by_field_name("body")
     if body is None:
@@ -529,24 +515,134 @@ def find_guarding_comparisons_before(function_node, call_node, source: bytes):
             else:
                 continue
 
-        for cmp_node, locally_negated in _walk_condition(guard_condition):
-            if cmp_node.type not in _BINARY_KINDS:
-                continue
-            operator = _operator_token(cmp_node)
-            if operator not in _COMPARISON_OPERATORS:
-                continue
-            if negate != locally_negated:
-                operator = _NEGATED_OPERATOR[operator]
-            left, right = _left_right(cmp_node)
-            if left is None or right is None:
-                continue
-            if left.type == "identifier":
-                yield _text(left, source), right, operator, wraps_call
-            if right.type == "identifier":
-                yield _text(right, source), left, _FLIPPED_OPERATOR[operator], wraps_call
+        yield guard_condition, wraps_call, negate
 
 
-_ALL_OPERATORS = _COMPARISON_OPERATORS | _INCREMENT_OPERATORS | _ARITHMETIC_OPERATORS
+_GUARD_RESULT_RANK = {"invalid": 0, "found": 1, "confirmed": 2}
+
+
+def _better_result(a: str, b: str) -> str:
+    return a if _GUARD_RESULT_RANK[a] >= _GUARD_RESULT_RANK[b] else b
+
+
+def _worse_result(a: str, b: str) -> str:
+    return a if _GUARD_RESULT_RANK[a] <= _GUARD_RESULT_RANK[b] else b
+
+
+def _evaluate_condition(node, wraps_call: bool, negated: bool, source: bytes, leaf_fn) -> str:
+    """Recursively evaluate whether `node` guarantees eventual termination
+    of the call it gates, returning "confirmed" (every comparison this
+    guard structurally depends on has a statically-confirmed bound),
+    "found" (the comparisons line up and move the right direction, but at
+    least one bound can't be confirmed statically), or "invalid" (this
+    expression - or something it unconditionally depends on - offers no
+    termination guarantee at all).
+
+    `and`/`or` require different combination rules depending on
+    `wraps_call`, because they constrain *when the call stops happening* in
+    opposite ways:
+
+    - wraps_call=True (`if cond: recurse()`): the call stops once `cond`
+      goes false. `A and B` goes false as soon as either operand does, so
+      either operand alone terminating it is enough (ANY); `A or B` only
+      goes false once *both* do, so both must independently terminate it
+      (ALL).
+    - wraps_call=False (`if cond: return` before an unconditional call):
+      the call stops once `cond` fires true. `A and B` only becomes true
+      once *both* operands do, so both must independently become true
+      (ALL); `A or B` becomes true as soon as either does (ANY).
+
+    A `not`/`!` wrapping a boolean operator flips which case applies (De
+    Morgan's) by flipping the effective and/or-ness at that node while
+    leaving `negated` to flip each leaf's own comparison operator, exactly
+    as for a `not`/`!` wrapping a bare comparison.
+    """
+    while node.type == "parenthesized_expression":
+        children = node.named_children
+        if len(children) != 1:
+            return "invalid"
+        node = children[0]
+
+    argument = _negated_argument(node)
+    if argument is not None:
+        return _evaluate_condition(argument, wraps_call, not negated, source, leaf_fn)
+
+    operator = _operator_token(node)
+
+    if operator in _AND_OPERATORS or operator in _OR_OPERATORS:
+        left, right = _left_right(node)
+        if left is None or right is None:
+            return "invalid"
+        is_and = operator in _AND_OPERATORS
+        effective_is_and = is_and if not negated else not is_and
+        require_all = (wraps_call and not effective_is_and) or (not wraps_call and effective_is_and)
+        left_result = _evaluate_condition(left, wraps_call, negated, source, leaf_fn)
+        right_result = _evaluate_condition(right, wraps_call, negated, source, leaf_fn)
+        return (
+            _worse_result(left_result, right_result)
+            if require_all
+            else _better_result(left_result, right_result)
+        )
+
+    if operator in _COMPARISON_OPERATORS and node.type in _BINARY_KINDS:
+        left, right = _left_right(node)
+        if left is None or right is None:
+            return "invalid"
+        best = "invalid"
+        if left.type == "identifier":
+            effective_op = _NEGATED_OPERATOR[operator] if negated else operator
+            best = _better_result(best, leaf_fn(_text(left, source), right, effective_op, wraps_call))
+        if right.type == "identifier":
+            flipped = _FLIPPED_OPERATOR[operator]
+            effective_op = _NEGATED_OPERATOR[flipped] if negated else flipped
+            best = _better_result(best, leaf_fn(_text(right, source), left, effective_op, wraps_call))
+        return best
+
+    return "invalid"
+
+
+def evaluate_guard(
+    function_node, call_node, source: bytes, module_constants: set[str], param_defaults: dict[str, bool]
+) -> str:
+    """Overall verdict for whether `call_node`'s recursion is guarded:
+    "confirmed", "found" (direction-correct but an unconfirmed bound), or
+    "invalid" (no guard site protects this call at all). Different
+    if-statements are independent alternatives - any single site that by
+    itself confirms termination is enough, regardless of what any other
+    site found."""
+    call_start = call_node.start_byte
+
+    def leaf_fn(ident, other_operand, operator, wraps_call):
+        expected_deltas = required_delta_for_termination(operator, wraps_call)
+        if expected_deltas is None:
+            return "invalid"
+        incremented = any(
+            has_increment_before(function_node, ident, call_start, source, delta)
+            or call_argument_increments(call_node, ident, source, delta)
+            for delta in expected_deltas
+        )
+        if not incremented:
+            return "invalid"
+        other_name = other_operand.text.decode() if other_operand.text else ""
+        bound_confirmed = (
+            other_operand.type in _NUMBER_KINDS
+            or param_defaults.get(other_name) is True
+            or other_name in module_constants
+        )
+        return "confirmed" if bound_confirmed else "found"
+
+    best = "invalid"
+    for guard_condition, wraps_call, negate in _find_guard_sites(function_node, call_node, source):
+        result = _evaluate_condition(guard_condition, wraps_call, negate, source, leaf_fn)
+        best = _better_result(best, result)
+        if best == "confirmed":
+            break
+    return best
+
+
+_ALL_OPERATORS = (
+    _COMPARISON_OPERATORS | _INCREMENT_OPERATORS | _ARITHMETIC_OPERATORS | _AND_OPERATORS | _OR_OPERATORS
+)
 
 
 def _operator_token(node) -> str | None:
