@@ -125,10 +125,18 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     except (SyntaxError, OSError):
         return []
 
-    guarded_class_names = _guarded_loader_class_names(tree)
+    try:
+        guarded_class_names = _guarded_loader_class_names(tree)
+        call_nodes = _find_yaml_calls(tree)
+    except RecursionError:
+        # _find_yaml_calls' scope-aware traversal recurses per AST node, so
+        # a pathologically deep (but entirely valid) expression can exceed
+        # Python's call-stack recursion limit - give up on this one file
+        # rather than aborting the whole scan.
+        return []
 
     findings = []
-    for call_node in _find_yaml_calls(tree):
+    for call_node in call_nodes:
         if _call_uses_guarded_loader(call_node, guarded_class_names):
             continue
         findings.append(

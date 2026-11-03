@@ -356,3 +356,16 @@ def test_method_resolves_a_later_module_import_is_flagged():
 def test_method_default_sees_class_body_local_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "method_default_sees_class_body_local.py")
     assert len(findings) == 1
+
+
+def test_deeply_nested_expression_does_not_crash_the_scan(tmp_path):
+    # The scope-aware call traversal recurses per AST node, so a
+    # pathologically deep (but entirely valid) expression must not blow
+    # Python's recursion limit and abort the whole scan.
+    deep_expr = " + ".join(str(i) for i in range(1200))
+    deeply_nested = tmp_path / "deeply_nested.py"
+    deeply_nested.write_text(f"VALUE = {deep_expr}\n")
+
+    findings = _run(deeply_nested)
+
+    assert findings == []
