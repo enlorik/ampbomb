@@ -1,3 +1,5 @@
+import time
+
 from ampbomb.checks.redos.heuristic import is_suspicious
 
 
@@ -70,3 +72,23 @@ def test_escaped_paren_does_not_break_group_tracking():
     # character early, so the quantifier right after the real `)` (the one
     # that actually repeats the group) never gets matched up with it.
     assert is_suspicious(r"^(a\)+)+$")
+
+
+def test_character_class_followed_by_double_quantifier_is_still_detected():
+    # Masking a class's contents to a fixed placeholder before running the
+    # non-group shape check must preserve "this whole class is followed by
+    # a double quantifier" detection - only the class's internal content
+    # (irrelevant to that shape) is replaced.
+    assert is_suspicious("[abc]++")
+
+
+def test_unterminated_character_class_run_does_not_scan_quadratically():
+    # `\[[^\]]+\]` backtracks over the rest of the string from every `[`
+    # when none of them ever find a closing `]` - O(n) starting positions x
+    # O(n) backtrack each. Masking classes in one linear pass up front
+    # means these regexes never see more than a constant-width `[...]`.
+    pattern = "[" * 80_000
+    start = time.monotonic()
+    result = is_suspicious(pattern)
+    assert time.monotonic() - start < 1.0
+    assert result is False

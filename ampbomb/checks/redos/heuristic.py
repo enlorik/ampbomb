@@ -33,6 +33,49 @@ _ADJACENT_REPEATS_RE = re.compile(
 )
 
 
+def _mask_character_classes(pattern: str) -> str:
+    # `_NON_GROUP_SUSPICIOUS_RE` and `_ADJACENT_REPEATS_RE` both treat a
+    # whole `[...]` as one atom via an unbounded `[^\]]*`/`[^\]]+` branch.
+    # `.search()` retries that branch from every `[` it finds, and each
+    # retry backtracks over the rest of the string before failing when the
+    # class never closes - O(n) retries x O(n) backtrack each is quadratic
+    # on a pattern full of unmatched `[`. Resolving every class in one
+    # linear pass up front (same scan `_structural_parens` already does)
+    # and replacing its contents with a fixed-size placeholder means those
+    # regexes only ever see a `[...]` of constant width.
+    out = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        char = pattern[i]
+        if char == '\\' and i + 1 < n:
+            out.append(pattern[i : i + 2])
+            i += 2
+            continue
+        if char == '[':
+            j = i + 1
+            if j < n and pattern[j] == '^':
+                j += 1
+            if j < n and pattern[j] == ']':
+                j += 1
+            while j < n and pattern[j] != ']':
+                j += 2 if pattern[j] == '\\' else 1
+            if j < n:
+                out.append('[X]')
+                i = j + 1
+            else:
+                # Unterminated class - everything from here to the end is
+                # invalid regex syntax either way (confirmation will reject
+                # it outright), so there's nothing worth preserving and
+                # nothing left to scan.
+                out.append('[')
+                i = n
+            continue
+        out.append(char)
+        i += 1
+    return ''.join(out)
+
+
 def _structural_parens(pattern: str):
     # Yield the index of every `(` and `)` that's actually a group
     # delimiter - skipping escaped characters (\() and character-class
@@ -83,10 +126,11 @@ def _has_suspicious_group(pattern: str) -> bool:
 
 
 def is_suspicious(pattern: str, unanchored: bool = False) -> bool:
+    masked = _mask_character_classes(pattern)
     if (
         _has_suspicious_group(pattern)
-        or bool(_NON_GROUP_SUSPICIOUS_RE.search(pattern))
-        or bool(_ADJACENT_REPEATS_RE.search(pattern))
+        or bool(_NON_GROUP_SUSPICIOUS_RE.search(masked))
+        or bool(_ADJACENT_REPEATS_RE.search(masked))
     ):
         return True
     # An unanchored search retries the whole pattern at every input
