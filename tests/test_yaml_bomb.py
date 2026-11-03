@@ -369,3 +369,13 @@ def test_deeply_nested_expression_does_not_crash_the_scan(tmp_path):
     findings = _run(deeply_nested)
 
     assert findings == []
+
+
+def test_reimport_clears_earlier_yaml_binding_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "reimport_clears_yaml_binding.py")
+    assert findings == []
+
+
+def test_parameter_annotation_executing_a_call_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "parameter_annotation_executes_call.py")
+    assert len(findings) == 1

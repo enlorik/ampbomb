@@ -460,14 +460,21 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
     def apply_binding_effect(stmt: ast.AST, bindings: dict[str, str]) -> None:
         """Mutate `bindings` to reflect what this statement itself binds,
         for statements that come after it in the same scope."""
-        if isinstance(stmt, ast.ImportFrom) and stmt.module == "yaml":
+        if isinstance(stmt, ast.ImportFrom):
             for alias in stmt.names:
-                if alias.name in _YAML_CALL_NAMES:
-                    bindings[alias.asname or alias.name] = "yaml_call"
+                local_name = alias.asname or alias.name
+                if stmt.module == "yaml" and alias.name in _YAML_CALL_NAMES:
+                    bindings[local_name] = "yaml_call"
+                else:
+                    # A name re-imported from a different module (e.g. an
+                    # earlier `from yaml import safe_load as parse`
+                    # followed later by `from json import loads as
+                    # parse`) must stop meaning the yaml import.
+                    bindings[local_name] = "other"
         elif isinstance(stmt, ast.Import):
             for alias in stmt.names:
-                if alias.name == "yaml":
-                    bindings[alias.asname or alias.name] = "yaml_module"
+                local_name = alias.asname or alias.name
+                bindings[local_name] = "yaml_module" if alias.name == "yaml" else "other"
         elif isinstance(stmt, ast.Assign):
             for target in stmt.targets:
                 if isinstance(target, ast.Name):
@@ -533,6 +540,13 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
                 visit_expr(decorator, enclosing_bindings)
             if func_node.returns is not None:
                 visit_expr(func_node.returns, enclosing_bindings)
+            # Without `from __future__ import annotations`, parameter
+            # annotations are ordinary expressions evaluated at definition
+            # time too (e.g. `def f(value: yaml.safe_load(raw)): ...`).
+            annotated_args = (*args.posonlyargs, *args.args, *args.kwonlyargs)
+            for arg in (*annotated_args, args.vararg, args.kwarg):
+                if arg is not None and arg.annotation is not None:
+                    visit_expr(arg.annotation, enclosing_bindings)
 
     def visit_function_body(func_node: ast.AST, enclosing_bindings: dict[str, str]) -> None:
         args = func_node.args
