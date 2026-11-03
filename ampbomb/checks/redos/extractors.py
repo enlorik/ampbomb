@@ -30,8 +30,17 @@ _PY_EXTRACTOR = re.compile(
     r'\s*\(\s*(r)?(["\'])((?:\\.|(?!\3)[^\\])+?)\3'
 )
 _JS_REGEXP = re.compile(r'new\s+RegExp\s*\(\s*(["\'])((?:\\.|(?!\1)[^\\])+?)\1')
+# A `/` inside a character class (`[/]`) doesn't end the literal, but the
+# plain "ordinary char" branch below has no notion of class boundaries and
+# would stop there anyway. `_SLASH_LITERAL_CLASS` consumes a whole `[...]`
+# run as one unit so a delimiter inside it can't be mistaken for the real
+# terminator; it's excluded from both ordinary-char branches (same reasoning
+# as excluding `\`) so `[` always has exactly one way to be consumed.
+_SLASH_LITERAL_CLASS = r'\[(?:\\.|[^\]\n])*\]'
 _JS_LITERAL = re.compile(
-    r'(?:=|return|[(,\[!&|:])\s*\/((?:\\.|[^/\n*\s\\])(?:\\.|[^/\n\\])*?)\/([gimsuy]{0,6})'
+    r'(?:=|return|[(,\[!&|:])\s*\/'
+    rf'((?:\\.|{_SLASH_LITERAL_CLASS}|[^/\n*\s\\\[])(?:\\.|{_SLASH_LITERAL_CLASS}|[^/\n\\\[])*?)'
+    r'\/([gimsuy]{0,6})'
     r'(?=\s*[;),.\]|&?]|\s*$)'
 )
 _GO_EXTRACTOR = re.compile(
@@ -41,7 +50,9 @@ _GO_EXTRACTOR = re.compile(
 _RS_EXTRACTOR = re.compile(r'Regex\s*::\s*new\s*\(\s*(r)?(["\'])((?:\\.|(?!\2)[^\\])+?)\2')
 _RUBY_REGEXP_NEW = re.compile(r'Regexp\s*\.\s*new\s*\(\s*(["\'])((?:\\.|(?!\1)[^\\])+?)\1')
 _RUBY_LITERAL = re.compile(
-    r'(?:=~|!~|=|return|[(,\[!&|:])\s*\/((?:\\.|[^/\n*\s\\])(?:\\.|[^/\n\\])*?)\/[imxo]{0,4}'
+    r'(?:=~|!~|=|return|[(,\[!&|:])\s*\/'
+    rf'((?:\\.|{_SLASH_LITERAL_CLASS}|[^/\n*\s\\\[])(?:\\.|{_SLASH_LITERAL_CLASS}|[^/\n\\\[])*?)'
+    r'\/[imxo]{0,4}'
     r'(?=\s*[;),.\]|&?]|\s*$)'
 )
 _JAVA_EXTRACTOR = re.compile(r'Pattern\s*\.\s*compile\s*\(\s*(["\'])((?:\\.|(?!\1)[^\\])+?)\1')

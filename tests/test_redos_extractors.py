@@ -26,6 +26,28 @@ def test_ruby_literal_and_regexp_new_both_extracted(tmp_path):
     assert "(a|aa)+b" in patterns
 
 
+def test_js_regex_literal_with_slash_in_character_class_is_extracted_in_full(tmp_path):
+    # A `/` inside `[...]` is just a class member, not the delimiter that
+    # ends the literal - treating it as the terminator truncates the
+    # pattern and drops everything from the class onward, including the
+    # trailing `$` that's part of what makes this vulnerable.
+    content = "const p = /^(a+)+[/]$/;\n"
+    file_path = _write(tmp_path, "validator.js", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert "^(a+)+[/]$" in patterns
+
+
+def test_ruby_regex_literal_with_slash_in_character_class_is_extracted_in_full(tmp_path):
+    content = "pattern.match?(value) if value =~ /^(a+)+[/]$/\n"
+    file_path = _write(tmp_path, "validator.rb", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert "^(a+)+[/]$" in patterns
+
+
 def test_java_pattern_compile_extracted(tmp_path):
     content = (
         "import java.util.regex.Pattern;\n\n"
