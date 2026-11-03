@@ -119,3 +119,13 @@ def test_brotli_running_size_guard_that_raises_is_not_flagged():
 def test_js_zstd_running_size_guard_that_throws_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "zstd_loop_guard_raises.js")
     assert findings == []
+
+
+def test_js_brotli_with_max_output_length_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "brotli_max_output_length.js")
+    assert findings == []
+
+
+def test_brotli_from_import_constructor_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "brotli_from_import.py")
+    assert len(findings) == 1

@@ -28,8 +28,11 @@ _JS_BROTLI_CALL_RE = re.compile(r"brotliDecompress(?:Sync)?\s*\(")
 _JS_ZSTD_CALL_RE = re.compile(r"\bdecompress\s*\(")
 # Node's BROTLI_DECODER_PARAM_LARGE_WINDOW only enables large-window decoding;
 # it is not a size cap, so it must never suppress a finding on its own.
+# maxOutputLength, by contrast, really does throw once decompressed output
+# exceeds it, so it's a genuine cap - but only for the call it's passed to.
 _JS_SIZE_ACCUM_RE = re.compile(r"\b(\w+)\s*\+=\s*[^;\n]*\.length\b")
 _JS_TERMINATOR_RE = re.compile(r"\b(?:break|return|throw)\b")
+_JS_MAX_OUTPUT_LENGTH_RE = re.compile(r"maxOutputLength")
 
 
 def analyze(file_path: Path) -> list[Finding]:
@@ -105,8 +108,9 @@ def _analyze_python(file_path: Path) -> list[Finding]:
 
 def _decompressor_assignments(tree: ast.AST, ctor_names: set[str]) -> dict[str, ast.Call]:
     """Map local variable name -> the Call it was assigned from, for
-    assignments whose call's attribute is one of `ctor_names`
-    (e.g. `x = y.Decompressor()` -> {"x": <that Call>})."""
+    assignments whose call is one of `ctor_names` - either accessed as an
+    attribute (`x = y.Decompressor()`) or bound directly by a `from ...
+    import Decompressor` style import (`x = Decompressor()`)."""
     assignments: dict[str, ast.Call] = {}
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
@@ -116,7 +120,8 @@ def _decompressor_assignments(tree: ast.AST, ctor_names: set[str]) -> dict[str, 
         if not (isinstance(target, ast.Name) and isinstance(value, ast.Call)):
             continue
         func = value.func
-        if isinstance(func, ast.Attribute) and func.attr in ctor_names:
+        callee_name = func.attr if isinstance(func, ast.Attribute) else _name_of(func)
+        if callee_name in ctor_names:
             assignments[target.id] = value
     return assignments
 
@@ -240,6 +245,10 @@ def _analyze_js_library(
 ) -> list[Finding]:
     findings = []
     for match in call_re.finditer(source):
+        if library == "brotli" and _JS_MAX_OUTPUT_LENGTH_RE.search(
+            _call_args_text(source, match.end() - 1)
+        ):
+            continue
         block = _enclosing_loop_block(source, match.start())
         if _js_has_running_size_guard(block):
             continue
@@ -258,6 +267,21 @@ def _analyze_js_library(
             )
         )
     return findings
+
+
+def _call_args_text(source: str, open_paren_pos: int) -> str:
+    """Text of a call's argument list, from its opening `(` through the
+    matching `)`, so an option like maxOutputLength can be tied to the
+    specific call it's passed to rather than matched anywhere in the file."""
+    depth = 0
+    for i in range(open_paren_pos, len(source)):
+        if source[i] == "(":
+            depth += 1
+        elif source[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return source[open_paren_pos : i + 1]
+    return source[open_paren_pos:]
 
 
 _JS_LOOP_HEADER_RE = re.compile(r"\b(?:for|while)\b[^{]*\{")
