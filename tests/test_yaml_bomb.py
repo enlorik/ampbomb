@@ -275,3 +275,21 @@ def test_local_import_does_not_leak_into_an_unrelated_sibling_function():
     # parameter.
     findings = _run(_TESTDATA / "vulnerable" / "local_import_does_not_leak_to_other_function.py")
     assert len(findings) == 1
+
+
+def test_qualified_loader_reference_is_not_confused_with_same_named_local_class():
+    # yaml.SafeLoader is always the real built-in, even when a local class
+    # happens to share that same final attribute name - only a bare name
+    # reference can mean the local guarded class.
+    findings = _run(_TESTDATA / "vulnerable" / "qualified_loader_name_collision.py")
+    assert len(findings) == 1
+
+
+def test_default_value_call_is_resolved_in_the_enclosing_scope():
+    findings = _run(_TESTDATA / "vulnerable" / "default_value_evaluated_in_enclosing_scope.py")
+    assert len(findings) == 1
+
+
+def test_js_bare_name_property_access_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "js_bare_name_property_access_collision.js")
+    assert findings == []

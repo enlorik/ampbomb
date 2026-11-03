@@ -158,7 +158,9 @@ def _analyze_js(file_path: Path) -> list[Finding]:
 
     call_suffix = r"\.(?:" + "|".join(_JS_YAML_CALL_NAMES) + r")\s*\("
     call_patterns = [r"\b" + re.escape(alias) + call_suffix for alias in module_aliases]
-    call_patterns += [r"\b" + re.escape(name) + r"\s*\(" for name in bare_load_names]
+    # (?<!\.) keeps a bare imported name from matching a property access on
+    # an unrelated object (e.g. `obj.load(raw)` where `obj` is unrelated).
+    call_patterns += [r"(?<!\.)\b" + re.escape(name) + r"\s*\(" for name in bare_load_names]
     call_re = re.compile("|".join(call_patterns))
 
     call_source = _strip_js_string_literals(source)
@@ -372,10 +374,26 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
 
     def visit(node: ast.AST, bindings: dict[str, str]) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            # Parameter defaults, decorators, and the return annotation are
+            # evaluated at definition time in the *enclosing* scope - a
+            # parameter can't shadow the module inside its own default
+            # expression (`def f(yaml=yaml.safe_load(raw)): ...`).
+            args = node.args
+            for default in (*args.defaults, *(d for d in args.kw_defaults if d is not None)):
+                visit(default, bindings)
+            if not isinstance(node, ast.Lambda):
+                for decorator in node.decorator_list:
+                    visit(decorator, bindings)
+                if node.returns is not None:
+                    visit(node.returns, bindings)
+
             scope_bindings = dict(bindings)
             scope_bindings.update(_own_scope_yaml_bindings(node))
-            for child in ast.iter_child_nodes(node):
-                visit(child, scope_bindings)
+            if isinstance(node, ast.Lambda):
+                visit(node.body, scope_bindings)
+            else:
+                for stmt in node.body:
+                    visit(stmt, scope_bindings)
             return
         if isinstance(node, ast.Call):
             func = node.func
@@ -572,16 +590,24 @@ def _call_uses_guarded_loader(call_node: ast.Call, guarded_class_names: set[str]
     for kw in call_node.keywords:
         if kw.arg != "Loader":
             continue
-        loader_name = _name_of(kw.value)
+        loader_name = _local_class_name(kw.value)
         if loader_name is not None and loader_name in guarded_class_names:
             return True
     # yaml.load(stream, Loader) and yaml.load_all(stream, Loader) also accept
     # the loader as the second positional argument.
     if len(call_node.args) >= 2:
-        loader_name = _name_of(call_node.args[1])
+        loader_name = _local_class_name(call_node.args[1])
         if loader_name is not None and loader_name in guarded_class_names:
             return True
     return False
+
+
+def _local_class_name(node: ast.AST) -> str | None:
+    """A guarded class is only ever referenced by its bare name
+    (e.g. `Loader=AliasLimitedLoader`) - a module-qualified reference like
+    `yaml.SafeLoader` always means the real built-in, even if some
+    unrelated local class happens to share that final attribute name."""
+    return node.id if isinstance(node, ast.Name) else None
 
 
 def _is_loader_base(base: ast.AST) -> bool:
