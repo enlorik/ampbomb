@@ -190,6 +190,7 @@ def test_vulnerable_fixtures_are_flagged():
         "trailing_digits_search.py",
         "optional_inner_atom.py",
         "slash_in_char_class.js",
+        "empty_negated_class.js",
     }
 
 

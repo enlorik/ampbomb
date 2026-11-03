@@ -30,7 +30,9 @@ class RedosCheck(Check):
             if extracted.language in _NON_BACKTRACKING_LANGUAGES:
                 continue
             if not heuristic.is_suspicious(
-                extracted.pattern, unanchored=extracted.unanchored_search
+                extracted.pattern,
+                unanchored=extracted.unanchored_search,
+                language=extracted.language,
             ):
                 continue
 

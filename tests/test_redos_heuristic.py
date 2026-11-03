@@ -92,3 +92,22 @@ def test_unterminated_character_class_run_does_not_scan_quadratically():
     result = is_suspicious(pattern)
     assert time.monotonic() - start < 1.0
     assert result is False
+
+
+def test_js_empty_negated_class_is_recognized_as_closed():
+    # [^] is a valid (if unusual) JavaScript class matching any character,
+    # including newline - closed right at the first `]`. Treating that `]`
+    # as a literal class member instead (the convention most other engines
+    # use) swallows the rest of the pattern looking for a second `]` that
+    # was never there, hiding everything structural beyond it.
+    assert is_suspicious("([^]+)+b$", language="js")
+
+
+def test_python_leading_bracket_in_class_is_still_treated_as_literal():
+    # Unlike JS, Python (and most other engines) treat a `]` immediately
+    # after `[`/`[^` as a literal class member, not the closer - [^]a]
+    # is "not ']' or 'a'", a class five characters wide. Closing early at
+    # the first `]` (the JS rule) leaves a stray "a]" right after the
+    # masked class, which breaks up the adjacency this shape depends on.
+    assert is_suspicious("[^]a]++")
+    assert not is_suspicious("[^]a]++", language="js")
