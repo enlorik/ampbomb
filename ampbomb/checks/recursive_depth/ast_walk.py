@@ -410,6 +410,33 @@ def parameter_names_with_numeric_defaults(function_node, source: bytes) -> dict[
     return result
 
 
+def _ordered_parameter_names(function_node, source: bytes) -> list[str]:
+    """Parameter names in declaration order, with a leading `self`/`this`
+    receiver dropped - a method's recursive call site never passes the
+    receiver as an explicit argument, so position 0 of the call's argument
+    list lines up with position 0 of this list only once the receiver
+    itself is removed from it."""
+    params_node = function_node.child_by_field_name("parameters")
+    if params_node is None:
+        return []
+    names: list[str] = []
+    for child in params_node.children:
+        name_node = None
+        if child.type == "identifier":
+            name_node = child
+        elif child.type in _DEFAULT_PARAM_KINDS:
+            name_node = (
+                child.child_by_field_name("name")
+                or child.child_by_field_name("left")
+                or child.child_by_field_name("pattern")
+            )
+        if name_node is not None:
+            names.append(_text(name_node, source))
+    if names and names[0] in _SELF_RECEIVER_NAMES:
+        names = names[1:]
+    return names
+
+
 def module_level_numeric_constants(root, source: bytes) -> set[str]:
     names = set()
     for node in root.children:
@@ -736,7 +763,7 @@ def evaluate_guard(
             return "invalid"
         incremented = any(
             has_increment_before(function_node, ident, call_node, source, delta)
-            or call_argument_increments(call_node, ident, source, delta)
+            or call_argument_increments(function_node, call_node, ident, source, delta)
             for delta in expected_deltas
         )
         if not incremented:
@@ -791,6 +818,45 @@ def _left_right(node):
 
 _AUGASSIGN_DELTA = {"+=": "+", "-=": "-"}
 _UPDATE_EXPRESSION_DELTA = {"++": "+", "--": "-"}
+_UNARY_KINDS = {"unary_operator", "unary_expression"}
+
+
+def _numeric_literal_value(node, source: bytes) -> float | None:
+    """The value of a (possibly sign-prefixed, e.g. `-1`) numeric literal
+    node, or None if `node` isn't one. Used to confirm an increment's
+    operand actually has the sign and magnitude its arithmetic operator
+    token implies - `n + 0` doesn't move `n` at all, and `n + (-1)` moves
+    it backward despite the `+`."""
+    if node is None:
+        return None
+    sign = 1.0
+    while node.type in _UNARY_KINDS:
+        operator = node.child_by_field_name("operator")
+        argument = node.child_by_field_name("argument")
+        if operator is None or argument is None or operator.type not in ("+", "-"):
+            return None
+        if operator.type == "-":
+            sign = -sign
+        node = argument
+    if node.type not in _NUMBER_KINDS:
+        return None
+    try:
+        return sign * float(_text(node, source))
+    except ValueError:
+        return None
+
+
+def _binary_step_matches_delta(binary_node, source: bytes, expected_delta: str) -> bool:
+    """True if `binary_node` (`ident OP operand`) is a genuine step in
+    `expected_delta`'s direction. The operator token alone isn't enough to
+    confirm that - `operand` also has to be a literal whose sign agrees
+    with it, since `n + 0` moves nothing and `n + (-1)` moves `n` the
+    opposite way from what the `+` suggests."""
+    if _operator_token(binary_node) != expected_delta:
+        return False
+    _, right = _left_right(binary_node)
+    value = _numeric_literal_value(right, source)
+    return value is not None and value > 0
 
 
 def has_increment_before(
@@ -840,7 +906,7 @@ def has_increment_before(
                 and right is not None
                 and _text(left, source) == variable
                 and right.type in _BINARY_KINDS
-                and _operator_token(right) == expected_delta
+                and _binary_step_matches_delta(right, source, expected_delta)
             ):
                 right_left, _ = _left_right(right)
                 if right_left is not None and _text(right_left, source) == variable:
@@ -870,19 +936,34 @@ def _is_on_guaranteed_path(node, path_blocks) -> bool:
     return False
 
 
-def call_argument_increments(call_node, variable: str, source: bytes, expected_delta: str) -> bool:
+def call_argument_increments(
+    function_node, call_node, variable: str, source: bytes, expected_delta: str
+) -> bool:
+    """True if the argument that actually binds to parameter `variable` on
+    the next call is a `variable +/- literal` step in `expected_delta`'s
+    direction. Checking every argument for the variable's name - rather
+    than only the one at `variable`'s own parameter position - would credit
+    an unrelated parameter's argument expression as if it advanced
+    `variable` itself: `f(depth, depth + 1)` binds `depth + 1` to whichever
+    parameter sits second, not to `depth`, so `depth` never actually
+    changes even though its name appears in that argument's text."""
     args_node = call_node.child_by_field_name("arguments")
     if args_node is None:
         return False
-    for arg in args_node.named_children:
-        if arg.type not in _BINARY_KINDS:
-            continue
-        if _operator_token(arg) != expected_delta:
-            continue
-        left, _ = _left_right(arg)
-        if left is not None and _text(left, source) == variable:
-            return True
-    return False
+    params = _ordered_parameter_names(function_node, source)
+    if variable not in params:
+        return False
+    position = params.index(variable)
+    args = args_node.named_children
+    if position >= len(args):
+        return False
+    arg = args[position]
+    if arg.type not in _BINARY_KINDS:
+        return False
+    if not _binary_step_matches_delta(arg, source, expected_delta):
+        return False
+    left, _ = _left_right(arg)
+    return left is not None and _text(left, source) == variable
 
 
 def base_case_guarded_params(function_node, call_node, source: bytes) -> set[str]:
@@ -909,12 +990,39 @@ def base_case_guarded_params(function_node, call_node, source: bytes) -> set[str
             continue
         if not _is_early_exit(consequence, source):
             continue
-        condition_text = _text(condition, source).strip().strip("()").strip()
         for p in params:
-            pattern = _EMPTY_CHECK_RE.pattern.format(p=re.escape(p))
-            if re.search(pattern, condition_text, re.IGNORECASE):
+            if _emptiness_condition_for_param(condition, p, source):
                 guarded.add(p)
     return guarded
+
+
+def _emptiness_condition_for_param(node, param: str, source: bytes) -> bool:
+    """True if `node` - or, when it's an `or`/`||` expression, at least one
+    of its operands - is *exactly* an emptiness/length-zero check on
+    `param`, such that the condition is guaranteed true whenever `param`
+    is empty no matter what else the full condition requires. An `and`
+    needs every operand to hold, so an emptiness check nested inside one is
+    not alone enough to guarantee the early exit fires: `len(items) == 0
+    and flag` does nothing when `flag` is false even though `items` is
+    empty, and recursion on the now-empty `items` continues unbounded. A
+    substring match anywhere in the condition's text would wrongly treat
+    that `and` the same as a bare `len(items) == 0`."""
+    while node.type == "parenthesized_expression":
+        children = node.named_children
+        if len(children) != 1:
+            return False
+        node = children[0]
+    operator = _operator_token(node)
+    if operator in _OR_OPERATORS:
+        left, right = _left_right(node)
+        if left is None or right is None:
+            return False
+        return _emptiness_condition_for_param(
+            left, param, source
+        ) or _emptiness_condition_for_param(right, param, source)
+    text = _text(node, source).strip()
+    pattern = _EMPTY_CHECK_RE.pattern.format(p=re.escape(param))
+    return re.fullmatch(pattern, text, re.IGNORECASE) is not None
 
 
 _SLICE_METHOD_NAMES = {"slice", "substring", "substr"}

@@ -439,3 +439,32 @@ def test_counter_increment_only_on_a_conditional_path_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "counter_increment_off_path.py")
     assert len(findings) == 1
     assert findings[0].confidence == "high"
+
+
+def test_argument_at_wrong_position_is_not_mistaken_for_the_guarded_params_own_step():
+    # `f(depth, depth + 1)` binds `depth + 1` to the second parameter
+    # (`value`), not to `depth` - the first argument passes `depth`
+    # through unchanged. The guarded variable's name appearing somewhere in
+    # the call's arguments isn't enough; it has to be the argument at
+    # `depth`'s own position.
+    findings = _run(_TESTDATA / "vulnerable" / "misattributed_argument_position.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_zero_step_increment_is_not_mistaken_for_progress():
+    # `f(n + 0)` has the `+` operator the guard expects, but adding zero
+    # never actually moves `n` toward the `n >= 10` bound.
+    findings = _run(_TESTDATA / "vulnerable" / "zero_step_increment.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_emptiness_check_anded_with_another_conjunct_is_still_flagged():
+    # `len(items) == 0 and flag` only early-exits when both hold - with
+    # `flag=False`, the function keeps recursing on an already-empty
+    # `items`. A bare substring match for the emptiness check inside that
+    # `and` would wrongly treat it the same as an unconditional base case.
+    findings = _run(_TESTDATA / "vulnerable" / "and_conjunct_emptiness_guard.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
