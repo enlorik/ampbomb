@@ -103,6 +103,29 @@ def test_ruby_literal_with_escaped_delimiter_is_extracted(tmp_path):
     assert r"^(a+)+\/$" in patterns
 
 
+def test_js_regex_literal_longer_than_old_cap_is_still_extracted(tmp_path):
+    # The old {2,80} bound on the literal body silently dropped anything
+    # longer than 80 chars - including the vulnerable suffix tacked onto a
+    # long-but-ordinary prefix.
+    body = "x" * 85 + "(a+)+"
+    content = f"const pattern = /^{body}$/;\n"
+    file_path = _write(tmp_path, "validator.js", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert f"^{body}$" in patterns
+
+
+def test_ruby_literal_longer_than_old_cap_is_still_extracted(tmp_path):
+    body = "x" * 85 + "(a+)+"
+    content = f"value =~ /^{body}$/\n"
+    file_path = _write(tmp_path, "validator.rb", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert f"^{body}$" in patterns
+
+
 def test_go_quoted_string_pattern_is_extracted(tmp_path):
     # Non-backtick Go strings use the same backslash-escaping rules as
     # Java/JS strings, and previously tripped a backreference bug that kept
