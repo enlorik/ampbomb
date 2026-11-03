@@ -671,6 +671,31 @@ def test_deeply_nested_early_exit_branch_does_not_crash_the_scanner(tmp_path):
     assert findings == []
 
 
+def test_unparenthesized_arrow_function_parameter_is_not_flagged():
+    # `const f = n => { if (n >= 10) return; return f(n + 1); };` -
+    # tree-sitter exposes the unparenthesized single parameter through a
+    # singular "parameter" field rather than "parameters", so looking up
+    # "parameters" alone finds nothing and the argument-progress check
+    # rejects `n + 1` as if `f` had no parameters at all.
+    findings = _run(_TESTDATA / "safe" / "unparenthesized_arrow_param_bounded.js")
+    assert findings == []
+
+
+def test_same_named_local_classes_in_different_factories_do_not_collide():
+    # `factory_one` and `factory_two` each define their own local class
+    # named `C` with a method named `walk` - two distinct class nodes that
+    # merely share a name. Keying the method lookup by name string alone
+    # would let the second `C.walk` silently overwrite the first's entry,
+    # so `factory_one`'s genuinely unguarded `self.walk()` resolves to
+    # `factory_two`'s nonrecursive `walk` instead of its own and produces
+    # no finding at all.
+    findings = _run(_TESTDATA / "vulnerable" / "same_named_local_classes_do_not_collide.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+    assert "C.walk" in findings[0].message
+    assert findings[0].line == 4
+
+
 def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
     # A guard condition built from ~1,100 chained `or`s nests the boolean
     # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were

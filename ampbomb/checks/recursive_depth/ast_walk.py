@@ -57,6 +57,7 @@ _EMPTY_CHECK_RE = re.compile(
 class FunctionInfo:
     name: str
     class_name: str | None
+    class_node: object | None
     enclosing_function: object | None
 
 
@@ -165,24 +166,32 @@ def _enclosing_function(node):
     return None
 
 
-def _enclosing_class_name(node) -> str | None:
-    """The class this function is a *direct* method of - stopping at the
-    first enclosing function boundary, not just the first enclosing class.
-    Without that stop, a plain closure nested inside a method would be
-    misattributed to the class several levels up, and could collide with
-    an unrelated same-named sibling method in that class's own method
-    table."""
+def _enclosing_class_node(node):
+    """The class node this function is a *direct* method of - stopping at
+    the first enclosing function boundary, not just the first enclosing
+    class. Without that stop, a plain closure nested inside a method
+    would be misattributed to the class several levels up, and could
+    collide with an unrelated same-named sibling method in that class's
+    own method table. Returns the node itself, not just its name: two
+    unrelated local classes that happen to share a name (each defined
+    inside a different factory function, say) are still two distinct
+    nodes, and a lookup keyed by name string alone would conflate their
+    separate method tables."""
     current = node.parent
     while current is not None:
         if current.type in _CLASS_KINDS:
-            name_node = current.child_by_field_name("name")
-            if name_node is not None:
-                return _text_of_identifier(name_node)
-            return None
+            return current
         if current.type in _FUNCTION_KINDS:
             return None
         current = current.parent
     return None
+
+
+def _enclosing_class_name(class_node) -> str | None:
+    if class_node is None:
+        return None
+    name_node = class_node.child_by_field_name("name")
+    return _text_of_identifier(name_node) if name_node is not None else None
 
 
 def _display_name(class_name: str | None, name: str) -> str:
@@ -224,9 +233,11 @@ def find_function_defs(root) -> dict[object, FunctionInfo]:
         name = _text_of_identifier(name_node) if name_node is not None else _declared_name(node)
         if name is None:
             continue
+        class_node = _enclosing_class_node(node)
         functions[node] = FunctionInfo(
             name=name,
-            class_name=_enclosing_class_name(node),
+            class_name=_enclosing_class_name(class_node),
+            class_node=class_node,
             enclosing_function=_enclosing_function(node),
         )
     return functions
@@ -237,22 +248,24 @@ def _build_lookup_indices(functions: dict[object, FunctionInfo]):
     maps each enclosing-function node (or None for module scope) to the
     *bare* functions directly defined in it, for resolving a bare call by
     walking the caller's actual enclosing-scope chain outward;
-    `methods_by_class` maps each class name to its direct methods, for the
-    permissive self./this. fallback below. A method belongs only in
-    `methods_by_class`, never in `locals_by_scope`: a class's methods
-    aren't callable by their bare name (only via `self.`/`this.`), and
-    `_enclosing_function` tracks function nesting only, not class nesting,
-    so a method directly in a module-level class has the exact same
-    `enclosing_function` of `None` as a bare module-level function - a
-    same-named one of each would otherwise collide in that shared bucket
-    and silently replace each other."""
+    `methods_by_class` maps each class NODE (not name - two unrelated
+    local classes can share a name, e.g. one defined inside each of two
+    different factory functions, and must not share a method table) to
+    its direct methods, for the permissive self./this. fallback below. A
+    method belongs only in `methods_by_class`, never in `locals_by_scope`:
+    a class's methods aren't callable by their bare name (only via
+    `self.`/`this.`), and `_enclosing_function` tracks function nesting
+    only, not class nesting, so a method directly in a module-level class
+    has the exact same `enclosing_function` of `None` as a bare
+    module-level function - a same-named one of each would otherwise
+    collide in that shared bucket and silently replace each other."""
     locals_by_scope: dict[object | None, dict[str, object]] = {}
-    methods_by_class: dict[str, dict[str, object]] = {}
+    methods_by_class: dict[object, dict[str, object]] = {}
     for node, info in functions.items():
-        if info.class_name is None:
+        if info.class_node is None:
             locals_by_scope.setdefault(info.enclosing_function, {})[info.name] = node
         else:
-            methods_by_class.setdefault(info.class_name, {})[info.name] = node
+            methods_by_class.setdefault(info.class_node, {})[info.name] = node
     return locals_by_scope, methods_by_class
 
 
@@ -276,7 +289,7 @@ def _resolve_bare_name(name: str, caller_node, locals_by_scope: dict):
 
 
 def _resolve_callee_node(
-    func_node, caller_node, caller_class_name: str | None, locals_by_scope: dict, methods_by_class: dict
+    func_node, caller_node, caller_class_node, locals_by_scope: dict, methods_by_class: dict
 ):
     if func_node.type == "identifier":
         name = _text_of_identifier(func_node)
@@ -287,8 +300,8 @@ def _resolve_callee_node(
         # (which Python/JS don't actually allow for same-class methods, but
         # keeping this permissive costs nothing), fall back to a sibling in
         # the same class.
-        if caller_class_name is not None:
-            bucket = methods_by_class.get(caller_class_name)
+        if caller_class_node is not None:
+            bucket = methods_by_class.get(caller_class_node)
             if bucket and name in bucket:
                 return bucket[name]
         return None
@@ -304,8 +317,8 @@ def _resolve_callee_node(
         # Only resolve self.foo()/this.foo() - calls through any other
         # receiver are ambiguous (could be any object with a same-named
         # method) and we'd rather miss them than misattribute a call.
-        if obj_text in _SELF_RECEIVER_NAMES and caller_class_name is not None:
-            bucket = methods_by_class.get(caller_class_name)
+        if obj_text in _SELF_RECEIVER_NAMES and caller_class_node is not None:
+            bucket = methods_by_class.get(caller_class_node)
             if bucket and name in bucket:
                 return bucket[name]
         return None
@@ -313,7 +326,7 @@ def _resolve_callee_node(
 
 
 def find_call_sites(
-    function_node, caller_class_name: str | None, locals_by_scope: dict, methods_by_class: dict
+    function_node, caller_class_node, locals_by_scope: dict, methods_by_class: dict
 ) -> list[tuple[object, object]]:
     body = function_node.child_by_field_name("body")
     if body is None:
@@ -326,7 +339,7 @@ def find_call_sites(
         if func is None:
             continue
         callee = _resolve_callee_node(
-            func, function_node, caller_class_name, locals_by_scope, methods_by_class
+            func, function_node, caller_class_node, locals_by_scope, methods_by_class
         )
         if callee is not None:
             results.append((callee, node))
@@ -341,7 +354,7 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
     functions = find_function_defs(root)
     locals_by_scope, methods_by_class = _build_lookup_indices(functions)
     call_edges: dict[object, list[tuple[object, object]]] = {
-        node: find_call_sites(node, info.class_name, locals_by_scope, methods_by_class)
+        node: find_call_sites(node, info.class_node, locals_by_scope, methods_by_class)
         for node, info in functions.items()
     }
 
@@ -439,12 +452,25 @@ def _typed_parameter_name_node(node):
     return None
 
 
+def _unparenthesized_arrow_parameter(function_node):
+    """A JS/TS arrow function's single parameter when it's written without
+    parentheses (`n => ...`) - tree-sitter exposes that one identifier
+    through a singular "parameter" field rather than the "parameters"
+    field a parenthesized parameter list uses, so looking up "parameters"
+    alone finds nothing and the function reads as having no parameters at
+    all."""
+    return function_node.child_by_field_name("parameter")
+
+
 def parameter_names_with_numeric_defaults(function_node, source: bytes) -> dict[str, bool]:
     """Maps parameter name -> True if it has a numeric default (a statically
     known bound), False if it's a plain parameter with no default."""
     params_node = function_node.child_by_field_name("parameters")
     result: dict[str, bool] = {}
     if params_node is None:
+        single = _unparenthesized_arrow_parameter(function_node)
+        if single is not None and single.type == "identifier":
+            result[_text(single, source)] = False
         return result
     for child in params_node.children:
         if child.type == "identifier":
@@ -479,7 +505,8 @@ def _ordered_parameter_names(function_node, source: bytes) -> list[str]:
     itself is removed from it."""
     params_node = function_node.child_by_field_name("parameters")
     if params_node is None:
-        return []
+        single = _unparenthesized_arrow_parameter(function_node)
+        return [_text(single, source)] if single is not None and single.type == "identifier" else []
     names: list[str] = []
     for child in params_node.children:
         name_node = None
