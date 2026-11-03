@@ -15,6 +15,7 @@ _FUNCTION_KINDS = {"function_definition", "function_declaration", "method_defini
 _CLASS_KINDS = {"class_definition", "class_declaration"}
 _CALL_KINDS = {"call", "call_expression"}
 _COMPARISON_OPERATORS = {"<", ">", "<=", ">=", "==", "!=", "===", "!=="}
+_EQUALITY_OPERATORS = {"==", "!=", "===", "!=="}
 _INCREMENT_OPERATORS = {"+=", "-="}
 _UPDATE_OPERATORS = {"++", "--"}
 _ARITHMETIC_OPERATORS = {"+", "-"}
@@ -200,15 +201,23 @@ def find_function_defs(root) -> dict[object, FunctionInfo]:
 def _build_lookup_indices(functions: dict[object, FunctionInfo]):
     """Two name -> node indices built from the registry: `locals_by_scope`
     maps each enclosing-function node (or None for module scope) to the
-    names directly defined in it, for resolving a bare call by walking the
-    caller's actual enclosing-scope chain outward; `methods_by_class` maps
-    each class name to its direct methods, for the permissive self./this.
-    fallback below."""
+    *bare* functions directly defined in it, for resolving a bare call by
+    walking the caller's actual enclosing-scope chain outward;
+    `methods_by_class` maps each class name to its direct methods, for the
+    permissive self./this. fallback below. A method belongs only in
+    `methods_by_class`, never in `locals_by_scope`: a class's methods
+    aren't callable by their bare name (only via `self.`/`this.`), and
+    `_enclosing_function` tracks function nesting only, not class nesting,
+    so a method directly in a module-level class has the exact same
+    `enclosing_function` of `None` as a bare module-level function - a
+    same-named one of each would otherwise collide in that shared bucket
+    and silently replace each other."""
     locals_by_scope: dict[object | None, dict[str, object]] = {}
     methods_by_class: dict[str, dict[str, object]] = {}
     for node, info in functions.items():
-        locals_by_scope.setdefault(info.enclosing_function, {})[info.name] = node
-        if info.class_name is not None:
+        if info.class_name is None:
+            locals_by_scope.setdefault(info.enclosing_function, {})[info.name] = node
+        else:
             methods_by_class.setdefault(info.class_name, {})[info.name] = node
     return locals_by_scope, methods_by_class
 
@@ -493,7 +502,14 @@ def _is_early_exit(node, source: bytes) -> bool:
         if not _is_early_exit(node.child_by_field_name("consequence"), source):
             return False
         alternatives = node.children_by_field_name("alternative")
-        if not alternatives:
+        # A Python if/elif/.../elif with no final else has a nonempty
+        # alternatives list even though every condition could end up
+        # false and fall straight through - only a chain that actually
+        # ends in an else_clause has covered every case. (A JS/TS chained
+        # `else if` always nests as a single else_clause wrapping its own
+        # if_statement, so this list never has more than one entry there
+        # and the same check applies uniformly.)
+        if not alternatives or alternatives[-1].type != "else_clause":
             return False
         return all(_is_early_exit(alt, source) for alt in alternatives)
     if node.type == "elif_clause":
@@ -774,7 +790,24 @@ def evaluate_guard(
             or param_defaults.get(other_name) is True
             or other_name in module_constants
         )
-        return "confirmed" if bound_confirmed else "found"
+        if not bound_confirmed:
+            return "found"
+        if operator in _EQUALITY_OPERATORS and not any(
+            has_increment_before(
+                function_node, ident, call_node, source, delta, require_unit_step=True
+            )
+            or call_argument_increments(
+                function_node, call_node, ident, source, delta, require_unit_step=True
+            )
+            for delta in expected_deltas
+        ):
+            # An exact-equality bound needs every step to land precisely on
+            # it - a confirmed non-unit step (`n += 2` toward `n == 3`) can
+            # jump clean over the target and recurse forever, so it's only
+            # ever "found" (direction-correct, unconfirmed), never
+            # "confirmed".
+            return "found"
+        return "confirmed"
 
     best = "invalid"
     for guard_condition, wraps_call, negate in _find_guard_sites(function_node, call_node, source):
@@ -860,7 +893,13 @@ def _binary_step_matches_delta(binary_node, source: bytes, expected_delta: str) 
 
 
 def has_increment_before(
-    function_node, variable: str, call_node, source: bytes, expected_delta: str
+    function_node,
+    variable: str,
+    call_node,
+    source: bytes,
+    expected_delta: str,
+    *,
+    require_unit_step: bool = False,
 ) -> bool:
     """True if `variable` is moved specifically in `expected_delta`'s
     direction ("+" or "-") somewhere guaranteed to run before `call_node`
@@ -870,7 +909,11 @@ def has_increment_before(
     must not count, the same sibling-path requirement `_find_guard_sites`
     applies to guards. Direction matters too: a guard that needs the
     counter rising to terminate is not satisfied by a decrement, and vice
-    versa."""
+    versa. `require_unit_step=True` additionally demands the step be
+    exactly magnitude 1 - needed for an exact-equality bound (`n == 3`),
+    where `n += 2` can jump clean over the target and never land on it,
+    unlike an inequality threshold which only needs eventual crossing
+    regardless of step size. `++`/`--` are always unit steps."""
     body = function_node.child_by_field_name("body")
     if body is None:
         return False
@@ -891,11 +934,13 @@ def has_increment_before(
                 moved_variable = variable
         elif node.type in _AUGASSIGN_KINDS:
             left = node.child_by_field_name("left")
+            right = node.child_by_field_name("right")
             op = _operator_token(node)
             if (
                 left is not None
                 and _text(left, source) == variable
                 and _AUGASSIGN_DELTA.get(op) == expected_delta
+                and (not require_unit_step or _numeric_literal_value(right, source) == 1)
             ):
                 moved_variable = variable
         elif node.type in _ASSIGN_KINDS:
@@ -908,8 +953,12 @@ def has_increment_before(
                 and right.type in _BINARY_KINDS
                 and _binary_step_matches_delta(right, source, expected_delta)
             ):
-                right_left, _ = _left_right(right)
-                if right_left is not None and _text(right_left, source) == variable:
+                right_left, right_right = _left_right(right)
+                if (
+                    right_left is not None
+                    and _text(right_left, source) == variable
+                    and (not require_unit_step or _numeric_literal_value(right_right, source) == 1)
+                ):
                     moved_variable = variable
         if moved_variable is not None and _is_on_guaranteed_path(node, path_blocks):
             return True
@@ -937,7 +986,13 @@ def _is_on_guaranteed_path(node, path_blocks) -> bool:
 
 
 def call_argument_increments(
-    function_node, call_node, variable: str, source: bytes, expected_delta: str
+    function_node,
+    call_node,
+    variable: str,
+    source: bytes,
+    expected_delta: str,
+    *,
+    require_unit_step: bool = False,
 ) -> bool:
     """True if the argument that actually binds to parameter `variable` on
     the next call is a `variable +/- literal` step in `expected_delta`'s
@@ -946,7 +1001,10 @@ def call_argument_increments(
     an unrelated parameter's argument expression as if it advanced
     `variable` itself: `f(depth, depth + 1)` binds `depth + 1` to whichever
     parameter sits second, not to `depth`, so `depth` never actually
-    changes even though its name appears in that argument's text."""
+    changes even though its name appears in that argument's text.
+    `require_unit_step=True` additionally demands the step be exactly
+    magnitude 1 (see `has_increment_before` for why that matters for an
+    exact-equality bound)."""
     args_node = call_node.child_by_field_name("arguments")
     if args_node is None:
         return False
@@ -962,8 +1020,10 @@ def call_argument_increments(
         return False
     if not _binary_step_matches_delta(arg, source, expected_delta):
         return False
-    left, _ = _left_right(arg)
-    return left is not None and _text(left, source) == variable
+    left, right = _left_right(arg)
+    if left is None or _text(left, source) != variable:
+        return False
+    return not require_unit_step or _numeric_literal_value(right, source) == 1
 
 
 def base_case_guarded_params(function_node, call_node, source: bytes) -> set[str]:

@@ -468,3 +468,31 @@ def test_emptiness_check_anded_with_another_conjunct_is_still_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "and_conjunct_emptiness_guard.py")
     assert len(findings) == 1
     assert findings[0].confidence == "high"
+
+
+def test_module_function_recursion_is_not_masked_by_a_same_named_method():
+    # A module-level `walk` and `C.walk` share the exact same
+    # `enclosing_function` of `None` - the method must not overwrite the
+    # bare function's own entry in that shared lookup bucket, or the
+    # module-level recursion's call graph loses its cycle entirely.
+    findings = _run(_TESTDATA / "vulnerable" / "same_named_method_masks_module_function.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_non_exhaustive_elif_chain_before_an_unconditional_call_is_flagged():
+    # `if flag: return` / `elif other_flag: return` with no final `else`
+    # can still fall through when both are false - not a guaranteed exit,
+    # so it must not count as a guard for the unconditional call after it.
+    findings = _run(_TESTDATA / "vulnerable" / "non_exhaustive_elif_chain_guard.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_equality_bound_with_a_step_that_overshoots_it_is_flagged():
+    # `n += 2` toward `n == 3` starting from 0 jumps 0, 2, 4, 6, ... and
+    # never lands on 3 exactly - unlike an inequality threshold, an exact
+    # equality bound needs every step to be exactly 1 to be confirmed.
+    findings = _run(_TESTDATA / "vulnerable" / "equality_bound_unreachable_step.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "low"
