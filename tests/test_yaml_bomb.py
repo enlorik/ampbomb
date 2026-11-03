@@ -178,3 +178,15 @@ def test_js_yaml_load_all_is_flagged():
 def test_subclass_of_guarded_loader_with_no_override_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "guarded_loader_subclass.py")
     assert findings == []
+
+
+def test_js_regex_literal_does_not_hide_a_later_call():
+    # `/'/g` must not be mistaken for the start of a string by the lexer,
+    # which would blank out everything after it including the real call.
+    findings = _run(_TESTDATA / "vulnerable" / "js_regex_literal_before_call.js")
+    assert len(findings) == 1
+
+
+def test_js_yaml_call_split_across_lines_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "js_yaml_call_split_across_lines.js")
+    assert len(findings) == 1

@@ -33,6 +33,70 @@ _JS_IMPORT_NAMED_RE = re.compile(
 )
 _JS_YAML_CALL_NAMES = ("load", "loadAll")
 
+_REGEX_PRECEDING_PUNCT = set("([{,;:=!&|?+-*%^~<>")
+_REGEX_PRECEDING_KEYWORDS = {
+    "return",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
+    "new",
+    "do",
+    "else",
+    "yield",
+    "await",
+    "case",
+    "void",
+    "delete",
+}
+
+
+def _regex_literal_can_start(source: str, pos: int) -> bool:
+    """A `/` starts a regex literal rather than a division operator when the
+    previous significant token is one that can precede an expression
+    (an operator/punctuation, a keyword, or nothing at all)."""
+    j = pos - 1
+    while j >= 0 and source[j] in " \t\r\n":
+        j -= 1
+    if j < 0:
+        return True
+    ch = source[j]
+    if ch in _REGEX_PRECEDING_PUNCT:
+        return True
+    if ch.isalnum() or ch in "_$":
+        k = j
+        while k >= 0 and (source[k].isalnum() or source[k] in "_$"):
+            k -= 1
+        return source[k + 1 : j + 1] in _REGEX_PRECEDING_KEYWORDS
+    return False
+
+
+def _find_regex_literal_end(source: str, start: int) -> int | None:
+    """start is the index of the opening '/' of a candidate regex literal.
+    Returns the index just past the literal (including trailing flags), or
+    None if it doesn't terminate before a newline (not a valid literal)."""
+    n = len(source)
+    i = start + 1
+    in_class = False
+    while i < n:
+        ch = source[i]
+        if ch == "\n":
+            return None
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "[":
+            in_class = True
+        elif ch == "]":
+            in_class = False
+        elif ch == "/" and not in_class:
+            i += 1
+            while i < n and (source[i].isalpha()):
+                i += 1
+            return i
+        i += 1
+    return None
+
 
 def analyze(file_path: Path) -> list[Finding]:
     suffix = file_path.suffix.lower()
@@ -88,18 +152,18 @@ def _analyze_js(file_path: Path) -> list[Finding]:
 
     call_source = _strip_js_string_literals(source)
     findings = []
-    for lineno, line in enumerate(call_source.splitlines(), start=1):
-        if call_re.search(line):
-            findings.append(
-                Finding(
-                    rule_id=_RULE_ID,
-                    message="yaml.load call (js-yaml) with no alias/anchor expansion guard",
-                    severity="medium",
-                    file_path=str(file_path),
-                    line=lineno,
-                    confidence="medium",
-                )
+    for match in call_re.finditer(call_source):
+        lineno = call_source.count("\n", 0, match.start()) + 1
+        findings.append(
+            Finding(
+                rule_id=_RULE_ID,
+                message="yaml.load call (js-yaml) with no alias/anchor expansion guard",
+                severity="medium",
+                file_path=str(file_path),
+                line=lineno,
+                confidence="medium",
             )
+        )
     return findings
 
 
@@ -142,6 +206,12 @@ def _strip_js_comments(source: str) -> str:
             result.append("".join(c if c == "\n" else " " for c in source[i:end]))
             i = end
             continue
+        if ch == "/" and _regex_literal_can_start(source, i):
+            end = _find_regex_literal_end(source, i)
+            if end is not None:
+                result.append(source[i:end])
+                i = end
+                continue
         result.append(ch)
         i += 1
     return "".join(result)
@@ -199,6 +269,12 @@ def _strip_js_string_literals(source: str) -> str:
             continue
 
         if mode and mode[0] == "expr":
+            if ch == "/" and _regex_literal_can_start(source, i):
+                end = _find_regex_literal_end(source, i)
+                if end is not None:
+                    result.append(source[i:end])
+                    i = end
+                    continue
             if ch in ("'", '"'):
                 stack.append(("quote", ch))
             elif ch == "`":
@@ -224,6 +300,12 @@ def _strip_js_string_literals(source: str) -> str:
             result.append(ch)
             i += 1
             continue
+        if ch == "/" and _regex_literal_can_start(source, i):
+            end = _find_regex_literal_end(source, i)
+            if end is not None:
+                result.append(source[i:end])
+                i = end
+                continue
         result.append(ch)
         i += 1
     return "".join(result)
