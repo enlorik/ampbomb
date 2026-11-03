@@ -146,31 +146,79 @@ def _strip_js_comments(source: str) -> str:
 
 
 def _strip_js_string_literals(source: str) -> str:
-    """Blank out the contents of string/template literals (preserving
-    newlines and overall length) so call-site matching never fires on text
-    that merely looks like a call inside a string, e.g. a config value or
-    example embedded as a string constant."""
+    """Blank out the literal-text contents of string/template literals
+    (preserving newlines and overall length) so call-site matching never
+    fires on text that merely looks like a call inside a string. Template
+    literal `${...}` interpolations are real executable code - e.g.
+    `` `${yaml.load(raw)}` `` - so their contents are left untouched rather
+    than blanked along with the surrounding literal text."""
     result = []
     i = 0
     n = len(source)
-    in_string = None
+    # Stack of modes: ("quote", char) inside a '/" string; ("template",)
+    # inside template-literal text; ("expr", brace_depth) inside a
+    # template literal's ${...} code region.
+    stack: list[tuple] = []
     while i < n:
         ch = source[i]
         nxt = source[i + 1] if i + 1 < n else ""
-        if in_string:
+        mode = stack[-1] if stack else None
+
+        if mode and mode[0] == "quote":
             if ch == "\\" and i + 1 < n:
                 result.append("  " if nxt != "\n" else " \n")
                 i += 2
                 continue
-            if ch == in_string:
-                in_string = None
+            if ch == mode[1]:
+                stack.pop()
                 result.append(ch)
             else:
                 result.append(ch if ch == "\n" else " ")
             i += 1
             continue
-        if ch in ("'", '"', "`"):
-            in_string = ch
+
+        if mode and mode[0] == "template":
+            if ch == "\\" and i + 1 < n:
+                result.append("  " if nxt != "\n" else " \n")
+                i += 2
+                continue
+            if ch == "`":
+                stack.pop()
+                result.append(ch)
+                i += 1
+                continue
+            if ch == "$" and nxt == "{":
+                stack.append(("expr", 0))
+                result.append("${")
+                i += 2
+                continue
+            result.append(ch if ch == "\n" else " ")
+            i += 1
+            continue
+
+        if mode and mode[0] == "expr":
+            if ch in ("'", '"'):
+                stack.append(("quote", ch))
+            elif ch == "`":
+                stack.append(("template",))
+            elif ch == "{":
+                stack[-1] = ("expr", mode[1] + 1)
+            elif ch == "}":
+                if mode[1] == 0:
+                    stack.pop()
+                else:
+                    stack[-1] = ("expr", mode[1] - 1)
+            result.append(ch)
+            i += 1
+            continue
+
+        if ch in ("'", '"'):
+            stack.append(("quote", ch))
+            result.append(ch)
+            i += 1
+            continue
+        if ch == "`":
+            stack.append(("template",))
             result.append(ch)
             i += 1
             continue
@@ -299,26 +347,27 @@ def _compose_node_enforces_alias_bound(method: ast.FunctionDef) -> bool:
     """Unlike construct_yaml_map, Composer.compose_node is dispatched through
     normal method resolution (self.compose_node(...)), so a subclass override
     here takes effect without any add_constructor-style re-registration.
-    Recognize it as a guard when it both references an alias/anchor event
-    (e.g. yaml.events.AliasEvent) and enforces a numeric or max/limit/cap
-    bound before raising."""
-    references_alias_event = any(
-        isinstance(node, (ast.Name, ast.Attribute)) and _ALIAS_NAME_RE.search(_name_of(node) or "")
-        for node in ast.walk(method)
-    )
-    if not references_alias_event:
-        return False
+    Recognize it as a guard only when an alias/anchor-bound comparison (e.g.
+    `self._alias_count > MAX_ALIASES`) actually gates a raise - an unrelated
+    comparison elsewhere in the method (e.g. `if index == 0`) must not count,
+    even if the method separately references an alias event somewhere else."""
     for node in ast.walk(method):
-        if not isinstance(node, ast.Compare):
+        if not isinstance(node, ast.If):
             continue
-        operands = [node.left, *node.comparators]
+        test = node.test
+        if not isinstance(test, ast.Compare):
+            continue
+        operands = [test.left, *test.comparators]
         names = [_name_of(operand) for operand in operands]
+        has_alias_name = any(name and _ALIAS_NAME_RE.search(name) for name in names)
         has_numeric_bound = any(
             isinstance(operand, ast.Constant) and isinstance(operand.value, (int, float))
             for operand in operands
         )
         has_named_bound = any(name and _BOUND_NAME_RE.search(name) for name in names)
-        if has_numeric_bound or has_named_bound:
+        if not (has_alias_name and (has_numeric_bound or has_named_bound)):
+            continue
+        if any(isinstance(inner, ast.Raise) for inner in ast.walk(node)):
             return True
     return False
 
@@ -364,6 +413,12 @@ def _call_uses_guarded_loader(call_node: ast.Call, guarded_class_names: set[str]
         if kw.arg != "Loader":
             continue
         loader_name = _name_of(kw.value)
+        if loader_name is not None and loader_name in guarded_class_names:
+            return True
+    # yaml.load(stream, Loader) and yaml.load_all(stream, Loader) also accept
+    # the loader as the second positional argument.
+    if len(call_node.args) >= 2:
+        loader_name = _name_of(call_node.args[1])
         if loader_name is not None and loader_name in guarded_class_names:
             return True
     return False

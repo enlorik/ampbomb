@@ -128,3 +128,31 @@ def test_c_accelerated_loader_bypasses_compose_node_override_and_is_flagged():
 def test_js_yaml_call_only_in_a_comment_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "js_yaml_call_only_in_comment.js")
     assert findings == []
+
+
+def test_compose_node_with_unrelated_comparison_is_flagged():
+    # An alias-event reference elsewhere in the method and an unrelated
+    # `if index == 0` comparison must not be mistaken for a real guard - the
+    # bound comparison has to actually gate the raise.
+    findings = _run(_TESTDATA / "vulnerable" / "compose_node_unrelated_comparison.py")
+    assert len(findings) == 1
+
+
+def test_positional_loader_arg_unguarded_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "positional_loader_arg.py")
+    assert len(findings) == 1
+
+
+def test_positional_loader_arg_guarded_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "positional_guarded_loader.py")
+    assert findings == []
+
+
+def test_js_yaml_call_inside_template_interpolation_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "js_yaml_call_in_template_expr.js")
+    assert len(findings) == 1
+
+
+def test_js_yaml_mention_in_template_literal_text_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "js_yaml_mention_in_template_text.js")
+    assert findings == []
