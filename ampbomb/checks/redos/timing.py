@@ -61,6 +61,13 @@ def _times_out(pattern: str, text: str, re_flags: int, timeout: float) -> bool:
         )
     except subprocess.TimeoutExpired:
         return True
+    except OSError:
+        # A pattern long enough to push argv+envp past the kernel's ARG_MAX
+        # raises OSError (E2BIG) instead of running at all. That's a real
+        # regex a scan can legitimately encounter well under the file-size
+        # limit, so treat invocation failure as inconclusive rather than
+        # letting one source literal abort the whole scan.
+        return False
     return False
 
 

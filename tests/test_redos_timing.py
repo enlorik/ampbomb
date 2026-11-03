@@ -1,4 +1,21 @@
+import subprocess
+
 from ampbomb.checks.redos import timing
+
+
+def test_argv_too_long_is_treated_as_not_vulnerable(monkeypatch):
+    # A pattern long enough to push argv+envp past the kernel's ARG_MAX makes
+    # subprocess.run raise OSError (E2BIG) instead of running at all - that's
+    # a real regex a scan can legitimately hit well under the file-size
+    # limit, and must not crash the whole scan.
+    def _raise(*_args, **_kwargs):
+        raise OSError("[Errno 7] Argument list too long")
+
+    monkeypatch.setattr(subprocess, "run", _raise)
+
+    result = timing.check_pattern(r"(a+)+$", timeout=1.0, n=30)
+
+    assert result.vulnerable is False
 
 
 def test_known_vulnerable_pattern_times_out_and_is_flagged():
