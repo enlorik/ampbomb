@@ -36,7 +36,15 @@ _JS_REGEXP = re.compile(r'new\s+RegExp\s*\(\s*(["\'])((?:\\.|(?!\1)[^\\])+?)\1')
 # run as one unit so a delimiter inside it can't be mistaken for the real
 # terminator; it's excluded from both ordinary-char branches (same reasoning
 # as excluding `\`) so `[` always has exactly one way to be consumed.
-_SLASH_LITERAL_CLASS = r'\[(?:\\.|[^\]\n\\])*\]'
+#
+# `[` is also one of the valid lead-in characters below (`arr[0] = /re/`),
+# so a run of unterminated classes (`[/[/[/...`) makes `.finditer()` retry
+# this branch from every single one of them. Capping how far it searches
+# for the closing `]` bounds each retry to constant work instead of
+# rescanning the rest of the line, which is what kept the overall scan
+# from degrading to quadratic on that input - no real character class is
+# anywhere close to 200 characters long.
+_SLASH_LITERAL_CLASS = r'\[(?:\\.|[^\]\n\\]){0,200}\]'
 _JS_LITERAL = re.compile(
     r'(?:=|return|[(,\[!&|:])\s*\/'
     rf'((?:\\.|{_SLASH_LITERAL_CLASS}|[^/\n*\s\\\[])(?:\\.|{_SLASH_LITERAL_CLASS}|[^/\n\\\[])*?)'

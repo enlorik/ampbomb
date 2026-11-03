@@ -135,6 +135,27 @@ def test_unterminated_char_class_with_many_backslashes_does_not_backtrack(tmp_pa
     assert result == []
 
 
+def test_unterminated_classes_do_not_make_extraction_quadratic():
+    # `[` is itself a valid lead-in char (`arr[0] = /re/`), so a run of
+    # unterminated classes with no closing `]` anywhere makes `.finditer()`
+    # retry `_SLASH_LITERAL_CLASS` from every one of them. Without a bound
+    # on how far each retry searches, that's O(n) retries x O(n) backtrack
+    # each - confirmed quadratic by doubling the input and checking the
+    # time roughly doubles too, rather than quadrupling.
+    short_line = "// " + "[/" * 8_000
+    long_line = "// " + "[/" * 16_000
+
+    start = time.monotonic()
+    assert extract_from_line(short_line, "js") == []
+    short_elapsed = time.monotonic() - start
+
+    start = time.monotonic()
+    assert extract_from_line(long_line, "js") == []
+    long_elapsed = time.monotonic() - start
+
+    assert long_elapsed < max(short_elapsed * 3, 1.0)
+
+
 def test_cpp_file_produces_zero_patterns_and_no_crash(tmp_path):
     content = (
         "#include <regex>\n\n"
