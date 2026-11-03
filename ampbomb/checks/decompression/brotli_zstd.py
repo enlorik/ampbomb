@@ -25,10 +25,16 @@ _ZSTD_CTOR_NAMES = {"decompressobj"}
 _JS_BROTLI_HINT = re.compile(r"brotliDecompress")
 _JS_ZSTD_HINT = re.compile(r"@mongodb-js/zstd")
 _JS_BROTLI_CALL_RE = re.compile(r"brotliDecompress(?:Sync)?\s*\(")
-# Excludes a preceding "." so a call on an unrelated object (customCodec
-# .decompress(...)) isn't mistaken for the @mongodb-js/zstd package's own
-# bare `decompress` export, which is always called unqualified.
-_JS_ZSTD_CALL_RE = re.compile(r"(?<!\.)\bdecompress\s*\(")
+_JS_ZSTD_BARE_CALL_RE = re.compile(r"\bdecompress\s*\(")
+# A `.`-prefixed identifier directly before the call, used to tell a
+# qualified `zstd.decompress(...)` from an unrelated `customCodec
+# .decompress(...)` - only the former is the @mongodb-js/zstd package's own
+# export, reached through a namespace binding instead of destructuring.
+_JS_QUALIFIER_RE = re.compile(r"([A-Za-z_$][\w$]*)\s*\.\s*$")
+_JS_ZSTD_NAMESPACE_BINDING_RE = re.compile(
+    r"(?:const|let|var)\s+(\w+)\s*=\s*require\(\s*['\"]@mongodb-js/zstd['\"]\s*\)"
+    r"|import\s+(?:\*\s+as\s+(\w+)|(\w+))\s+from\s+['\"]@mongodb-js/zstd['\"]"
+)
 # Node's BROTLI_DECODER_PARAM_LARGE_WINDOW only enables large-window decoding;
 # it is not a size cap, so it must never suppress a finding on its own.
 # maxOutputLength, by contrast, really does throw once decompressed output
@@ -62,6 +68,7 @@ def _analyze_python(file_path: Path) -> list[Finding]:
         return []
 
     scope_by_node, loop_by_node = _build_containment_index(tree)
+    ctor_by_scope, all_names_by_scope = _own_assignments_by_scope(tree, scope_by_node)
     brotli_names_cache: dict[ast.AST, set[str]] = {}
     zstd_names_cache: dict[ast.AST, set[str]] = {}
 
@@ -80,14 +87,18 @@ def _analyze_python(file_path: Path) -> list[Finding]:
         if uses_brotli and attr in _BROTLI_METHODS:
             names = brotli_names_cache.get(scope)
             if names is None:
-                names = _decompressor_names(scope, _BROTLI_CTOR_NAMES)
+                names = _decompressor_names(
+                    scope, _BROTLI_CTOR_NAMES, scope_by_node, ctor_by_scope, all_names_by_scope
+                )
                 brotli_names_cache[scope] = names
             if receiver_name in names:
                 library = "brotli"
         if library is None and uses_zstd and attr == _ZSTD_METHOD:
             names = zstd_names_cache.get(scope)
             if names is None:
-                names = _decompressor_names(scope, _ZSTD_CTOR_NAMES)
+                names = _decompressor_names(
+                    scope, _ZSTD_CTOR_NAMES, scope_by_node, ctor_by_scope, all_names_by_scope
+                )
                 zstd_names_cache[scope] = names
             if receiver_name in names:
                 library = "zstandard"
@@ -122,26 +133,65 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     return findings
 
 
-def _decompressor_names(scope: ast.AST, ctor_names: set[str]) -> set[str]:
-    """Local variable names bound to one of `ctor_names` within `scope` -
-    either accessed as an attribute (`x = y.Decompressor()`) or bound
-    directly by a `from ... import Decompressor` style import
-    (`x = Decompressor()`). Scoped to the enclosing function (not the whole
-    file) so two different functions reusing the same local variable name
-    for differently-guarded instances can't be confused with each other."""
-    names: set[str] = set()
-    for node in ast.walk(scope):
-        if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
-            continue
-        target = node.targets[0]
-        value = node.value
-        if not (isinstance(target, ast.Name) and isinstance(value, ast.Call)):
-            continue
-        func = value.func
-        callee_name = func.attr if isinstance(func, ast.Attribute) else _name_of(func)
-        if callee_name in ctor_names:
-            names.add(target.id)
-    return names
+def _own_assignments_by_scope(
+    tree: ast.AST, scope_by_node: dict[ast.AST, ast.AST]
+) -> tuple[dict[ast.AST, dict[str, str]], dict[ast.AST, set[str]]]:
+    """One whole-tree pass bucketing every assignment by the scope it's
+    directly written in (not some nested function's scope, even though a
+    plain `ast.walk` of that nested function's enclosing scope would also
+    reach it textually): `ctor_by_scope[scope]` maps a locally-assigned
+    name to the constructor it was called with (`x = y.Decompressor()` or
+    a direct `x = Decompressor()` import-bound call); `all_names_by_scope`
+    is every name assigned to anything at all in that scope, used to tell
+    whether an outer scope's binding is shadowed before it's ever inherited."""
+    ctor_by_scope: dict[ast.AST, dict[str, str]] = {}
+    all_names_by_scope: dict[ast.AST, set[str]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target = node.targets[0]
+            if not isinstance(target, ast.Name):
+                continue
+            scope = scope_by_node[node]
+            all_names_by_scope.setdefault(scope, set()).add(target.id)
+            value = node.value
+            if isinstance(value, ast.Call):
+                func = value.func
+                callee_name = func.attr if isinstance(func, ast.Attribute) else _name_of(func)
+                if callee_name is not None:
+                    ctor_by_scope.setdefault(scope, {})[target.id] = callee_name
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            all_names_by_scope.setdefault(scope_by_node[node], set()).add(node.target.id)
+    return ctor_by_scope, all_names_by_scope
+
+
+def _decompressor_names(
+    scope: ast.AST,
+    ctor_names: set[str],
+    scope_by_node: dict[ast.AST, ast.AST],
+    ctor_by_scope: dict[ast.AST, dict[str, str]],
+    all_names_by_scope: dict[ast.AST, set[str]],
+) -> set[str]:
+    """Names bound to one of `ctor_names` and visible from `scope`: assigned
+    directly in `scope`, or assigned in an enclosing scope (module level, or
+    an outer function this one closes over) and not reassigned to something
+    else anywhere in between - a module-level `decompressor =
+    brotli.Decompressor()` read by a function that never reassigns
+    `decompressor` locally is a real closure read of the outer binding, not
+    a miss; a function that *does* reassign it locally shadows the outer
+    name for itself and anything nested inside it."""
+    visible: set[str] = set()
+    shadowed: set[str] = set()
+    current = scope
+    while True:
+        for name, callee in ctor_by_scope.get(current, {}).items():
+            if callee in ctor_names and name not in shadowed:
+                visible.add(name)
+        shadowed |= all_names_by_scope.get(current, set())
+        parent = scope_by_node[current]
+        if parent is current:
+            break
+        current = parent
+    return visible
 
 
 def _build_containment_index(
@@ -232,7 +282,7 @@ def _analyze_js(file_path: Path) -> list[Finding]:
     if _JS_BROTLI_HINT.search(source):
         findings.extend(_analyze_js_library(file_path, source, "brotli", _JS_BROTLI_CALL_RE))
     if _JS_ZSTD_HINT.search(source):
-        findings.extend(_analyze_js_library(file_path, source, "zstd", _JS_ZSTD_CALL_RE))
+        findings.extend(_analyze_js_zstd(file_path, source))
     return findings
 
 
@@ -241,28 +291,61 @@ def _analyze_js_library(
 ) -> list[Finding]:
     findings = []
     for match in call_re.finditer(source):
-        if library == "brotli" and _JS_MAX_OUTPUT_LENGTH_RE.search(
-            _call_args_text(source, match.end() - 1)
-        ):
+        if _JS_MAX_OUTPUT_LENGTH_RE.search(_call_args_text(source, match.end() - 1)):
             continue
         block = _enclosing_loop_block(source, match.start())
         if _js_has_running_size_guard(block):
             continue
-        lineno = source.count("\n", 0, match.start()) + 1
-        findings.append(
-            Finding(
-                rule_id=_RULE_ID,
-                message=(
-                    f"{library} decompress call with no large-window/size-cap "
-                    f"guard and no running-size check"
-                ),
-                severity="high",
-                file_path=str(file_path),
-                line=lineno,
-                confidence="medium",
-            )
-        )
+        findings.append(_make_js_finding(file_path, source, match.start(), library))
     return findings
+
+
+def _analyze_js_zstd(file_path: Path, source: str) -> list[Finding]:
+    """Zstd's call site needs its own pass rather than `_analyze_js_library`:
+    its import is always a bare `decompress` (destructured or, via a
+    namespace binding, qualified), so matching has to tell those two real
+    forms apart from an unrelated object's own same-named `.decompress()`
+    method, which a single fixed call regex can't express."""
+    bindings = _zstd_namespace_bindings(source)
+    findings = []
+    for match in _JS_ZSTD_BARE_CALL_RE.finditer(source):
+        qualifier = _JS_QUALIFIER_RE.search(source[: match.start()])
+        if qualifier is not None and qualifier.group(1) not in bindings:
+            continue
+        block = _enclosing_loop_block(source, match.start())
+        if _js_has_running_size_guard(block):
+            continue
+        findings.append(_make_js_finding(file_path, source, match.start(), "zstd"))
+    return findings
+
+
+def _zstd_namespace_bindings(source: str) -> set[str]:
+    """Local identifiers bound to the whole `@mongodb-js/zstd` module (a
+    `require(...)` assignment, or a namespace/default import) - `decompress`
+    called through one of these (`zstd.decompress(chunk)`) is the same
+    package call as the destructured `decompress(chunk)` form, just written
+    with an explicit qualifier instead."""
+    bindings = set()
+    for match in _JS_ZSTD_NAMESPACE_BINDING_RE.finditer(source):
+        name = match.group(1) or match.group(2) or match.group(3)
+        if name:
+            bindings.add(name)
+    return bindings
+
+
+def _make_js_finding(file_path: Path, source: str, match_start: int, library: str) -> Finding:
+    lineno = source.count("\n", 0, match_start) + 1
+    return Finding(
+        rule_id=_RULE_ID,
+        message=(
+            f"{library} decompress call with no large-window/size-cap "
+            f"guard and no running-size check"
+        ),
+        severity="high",
+        file_path=str(file_path),
+        line=lineno,
+        confidence="medium",
+    )
 
 
 def _call_args_text(source: str, open_paren_pos: int) -> str:

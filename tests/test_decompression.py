@@ -159,6 +159,32 @@ def test_unrelated_decompress_method_is_not_misclassified_as_zstd():
     assert findings == []
 
 
+def test_zstd_namespace_binding_decompress_call_is_flagged():
+    # `const zstd = require("@mongodb-js/zstd")` then `zstd.decompress(...)`
+    # is the same package call as the destructured `decompress(...)` form,
+    # just qualified - must not be excluded as if it were some unrelated
+    # object's own `.decompress()` method.
+    findings = _run(_TESTDATA / "vulnerable" / "zstd_namespace_binding.js")
+    assert len(findings) == 1
+    assert "zstd" in findings[0].message
+
+
+def test_brotli_module_level_decompressor_used_in_a_function_is_flagged():
+    # The decompressor is constructed at module scope and read as a closure
+    # inside the function with no local reassignment - a real binding, not
+    # a scope the per-function-only search used to miss.
+    findings = _run(_TESTDATA / "vulnerable" / "brotli_module_level_decompressor.py")
+    assert len(findings) == 1
+
+
+def test_local_shadow_of_a_module_level_decompressor_name_is_not_flagged():
+    # The function's own `decompressor` reassigns the name to an unrelated
+    # object - it must not inherit the module-level brotli binding just
+    # because they share a name.
+    findings = _run(_TESTDATA / "safe" / "brotli_local_shadow_of_module_level_name.py")
+    assert findings == []
+
+
 def test_scanning_many_unrelated_functions_does_not_blow_up(tmp_path):
     # Rescanning the whole file for every attribute call (including
     # unrelated ones like logger.info()) made this quadratic - 500 simple
