@@ -1,5 +1,7 @@
+import importlib.util
 from pathlib import Path
 
+import pytest
 import yaml
 
 from ampbomb.checks.yaml_bomb.check import YamlBombCheck
@@ -9,6 +11,20 @@ _TESTDATA = Path(__file__).parent.parent / "testdata" / "yaml_bomb"
 
 def _run(file_path: Path):
     return YamlBombCheck().run(file_path)
+
+
+def _load_fixture_module(name: str):
+    path = _TESTDATA / "safe" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _aliased_yaml(alias_count: int) -> str:
+    lines = ["root: &a value", "items:"]
+    lines += ["  - *a"] * alias_count
+    return "\n".join(lines) + "\n"
 
 
 def test_plain_safe_load_is_flagged():
@@ -73,6 +89,23 @@ def test_custom_loader_with_alias_count_guard_is_not_flagged():
 def test_custom_loader_guarding_load_all_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "guarded_load_all.py")
     assert findings == []
+
+
+def test_guarded_loader_fixture_actually_enforces_its_alias_limit():
+    # The scanner recognizing this pattern is only half the story - the
+    # fixture itself has to really reject a document over MAX_ALIASES=100,
+    # not just read an attribute PyYAML never populates.
+    module = _load_fixture_module("guarded_loader")
+    module.load_config(_aliased_yaml(50))
+    with pytest.raises(ValueError):
+        module.load_config(_aliased_yaml(150))
+
+
+def test_guarded_load_all_fixture_actually_enforces_its_alias_limit():
+    module = _load_fixture_module("guarded_load_all")
+    module.load_documents(_aliased_yaml(20))
+    with pytest.raises(ValueError):
+        module.load_documents(_aliased_yaml(80))
 
 
 def test_file_with_no_yaml_calls_is_not_flagged():
@@ -190,3 +223,15 @@ def test_js_regex_literal_does_not_hide_a_later_call():
 def test_js_yaml_call_split_across_lines_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "js_yaml_call_split_across_lines.js")
     assert len(findings) == 1
+
+
+def test_js_namespace_suffix_collision_is_not_flagged():
+    # "notyaml" ends with "yaml" - matching must require a left word
+    # boundary so the resolved "yaml" alias can't match inside it.
+    findings = _run(_TESTDATA / "safe" / "js_namespace_suffix_collision.js")
+    assert findings == []
+
+
+def test_js_yaml_call_text_inside_regex_literal_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "js_yaml_call_text_inside_regex.js")
+    assert findings == []

@@ -98,6 +98,17 @@ def _find_regex_literal_end(source: str, start: int) -> int | None:
     return None
 
 
+def _blank_regex_literal(source: str, start: int, end: int) -> str:
+    """Blank a regex literal's body (keeping the delimiters and flags),
+    preserving length, so its contents can't look like a live YAML call
+    (e.g. a pattern that literally contains the text `yaml.load(raw)`)."""
+    text = source[start:end]
+    i = len(text) - 1
+    while i > 0 and text[i].isalpha():
+        i -= 1
+    return text[0] + " " * (i - 1) + text[i:]
+
+
 def analyze(file_path: Path) -> list[Finding]:
     suffix = file_path.suffix.lower()
     if suffix == ".py":
@@ -146,7 +157,7 @@ def _analyze_js(file_path: Path) -> list[Finding]:
         return []
 
     call_suffix = r"\.(?:" + "|".join(_JS_YAML_CALL_NAMES) + r")\s*\("
-    call_patterns = [re.escape(alias) + call_suffix for alias in module_aliases]
+    call_patterns = [r"\b" + re.escape(alias) + call_suffix for alias in module_aliases]
     call_patterns += [r"\b" + re.escape(name) + r"\s*\(" for name in bare_load_names]
     call_re = re.compile("|".join(call_patterns))
 
@@ -272,7 +283,7 @@ def _strip_js_string_literals(source: str) -> str:
             if ch == "/" and _regex_literal_can_start(source, i):
                 end = _find_regex_literal_end(source, i)
                 if end is not None:
-                    result.append(source[i:end])
+                    result.append(_blank_regex_literal(source, i, end))
                     i = end
                     continue
             if ch in ("'", '"'):
@@ -303,7 +314,7 @@ def _strip_js_string_literals(source: str) -> str:
         if ch == "/" and _regex_literal_can_start(source, i):
             end = _find_regex_literal_end(source, i)
             if end is not None:
-                result.append(source[i:end])
+                result.append(_blank_regex_literal(source, i, end))
                 i = end
                 continue
         result.append(ch)
