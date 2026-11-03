@@ -29,7 +29,7 @@ _JS_ZSTD_CALL_RE = re.compile(r"\bdecompress\s*\(")
 # Node's BROTLI_DECODER_PARAM_LARGE_WINDOW only enables large-window decoding;
 # it is not a size cap, so it must never suppress a finding on its own.
 _JS_SIZE_ACCUM_RE = re.compile(r"\b(\w+)\s*\+=\s*[^;\n]*\.length\b")
-_JS_BREAK_RE = re.compile(r"\bbreak\b")
+_JS_TERMINATOR_RE = re.compile(r"\b(?:break|return|throw)\b")
 
 
 def analyze(file_path: Path) -> list[Finding]:
@@ -74,8 +74,7 @@ def _analyze_python(file_path: Path) -> list[Finding]:
             continue
 
         loop = _enclosing_loop(tree, node)
-        scope = _enclosing_scope(tree, node)
-        if library == "zstandard" and _scope_has_zstd_window_cap(scope):
+        if library == "zstandard" and _zstd_decompressor_has_window_cap(tree, receiver_name):
             continue
         if loop is not None and _loop_has_running_size_guard(loop):
             continue
@@ -104,9 +103,11 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     return findings
 
 
-def _decompressor_names(tree: ast.AST, ctor_names: set[str]) -> set[str]:
-    """Local variables bound to the result of one of `ctor_names` (e.g. `x = y.Decompressor()`)."""
-    names: set[str] = set()
+def _decompressor_assignments(tree: ast.AST, ctor_names: set[str]) -> dict[str, ast.Call]:
+    """Map local variable name -> the Call it was assigned from, for
+    assignments whose call's attribute is one of `ctor_names`
+    (e.g. `x = y.Decompressor()` -> {"x": <that Call>})."""
+    assignments: dict[str, ast.Call] = {}
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
             continue
@@ -116,18 +117,12 @@ def _decompressor_names(tree: ast.AST, ctor_names: set[str]) -> set[str]:
             continue
         func = value.func
         if isinstance(func, ast.Attribute) and func.attr in ctor_names:
-            names.add(target.id)
-    return names
+            assignments[target.id] = value
+    return assignments
 
 
-def _enclosing_scope(tree: ast.AST, call_node: ast.Call) -> ast.AST:
-    scope = tree
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-            n is call_node for n in ast.walk(node)
-        ):
-            scope = node
-    return scope
+def _decompressor_names(tree: ast.AST, ctor_names: set[str]) -> set[str]:
+    return set(_decompressor_assignments(tree, ctor_names))
 
 
 def _enclosing_loop(tree: ast.AST, call_node: ast.Call) -> ast.AST | None:
@@ -140,17 +135,34 @@ def _enclosing_loop(tree: ast.AST, call_node: ast.Call) -> ast.AST | None:
     return loop
 
 
-def _scope_has_zstd_window_cap(scope: ast.AST) -> bool:
-    for node in ast.walk(scope):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        callee_name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
-        if callee_name != "ZstdDecompressor":
-            continue
-        if any(kw.arg == _ZSTD_WINDOW_CAP_KWARG for kw in node.keywords):
-            return True
+def _zstd_decompressor_has_window_cap(tree: ast.AST, decompressor_var: str | None) -> bool:
+    """True if the specific ZstdDecompressor instance that `decompressor_var`
+    (a `.decompressobj()` call) was created from was itself constructed with
+    max_window_size - not just any capped instance anywhere in the file."""
+    if decompressor_var is None:
+        return False
+    decompressobj_calls = _decompressor_assignments(tree, _ZSTD_CTOR_NAMES)
+    decompressobj_call = decompressobj_calls.get(decompressor_var)
+    if decompressobj_call is None:
+        return False
+
+    receiver = decompressobj_call.func.value
+    if isinstance(receiver, ast.Call):
+        return _is_capped_zstd_ctor_call(receiver)
+    if isinstance(receiver, ast.Name):
+        ctor_calls = _decompressor_assignments(tree, {"ZstdDecompressor"})
+        ctor_call = ctor_calls.get(receiver.id)
+        if ctor_call is not None:
+            return _is_capped_zstd_ctor_call(ctor_call)
     return False
+
+
+def _is_capped_zstd_ctor_call(call: ast.Call) -> bool:
+    func = call.func
+    callee_name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
+    if callee_name != "ZstdDecompressor":
+        return False
+    return any(kw.arg == _ZSTD_WINDOW_CAP_KWARG for kw in call.keywords)
 
 
 def _loop_has_running_size_guard(loop: ast.AST) -> bool:
@@ -166,8 +178,10 @@ def _loop_has_running_size_guard(loop: ast.AST) -> bool:
         )
         for n in ast.walk(loop)
     )
-    has_break = any(isinstance(n, ast.Break) for n in ast.walk(loop))
-    return has_guard_compare and has_break
+    has_terminator = any(
+        isinstance(n, (ast.Break, ast.Raise, ast.Return)) for n in ast.walk(loop)
+    )
+    return has_guard_compare and has_terminator
 
 
 def _accumulated_size_vars(loop: ast.AST) -> set[str]:
@@ -278,7 +292,7 @@ def _enclosing_loop_block(source: str, position: int) -> str:
 
 def _js_has_running_size_guard(source: str) -> bool:
     accum_vars = set(_JS_SIZE_ACCUM_RE.findall(source))
-    if not accum_vars or not _JS_BREAK_RE.search(source):
+    if not accum_vars or not _JS_TERMINATOR_RE.search(source):
         return False
     for var in accum_vars:
         escaped = re.escape(var)

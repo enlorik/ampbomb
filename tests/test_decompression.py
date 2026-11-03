@@ -101,3 +101,21 @@ def test_js_file_using_both_brotli_and_zstd_flags_the_unguarded_one():
 def test_unrelated_process_call_is_not_misclassified_as_brotli():
     findings = _run(_TESTDATA / "safe" / "brotli_unrelated_receiver.py")
     assert findings == []
+
+
+def test_capped_zstd_instance_does_not_hide_an_unrelated_uncapped_one():
+    findings = _run(
+        _TESTDATA / "vulnerable" / "zstd_capped_instance_does_not_cover_uncapped.py"
+    )
+    assert len(findings) == 1
+    assert findings[0].line == 19
+
+
+def test_brotli_running_size_guard_that_raises_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "brotli_running_size_guard_raises.py")
+    assert findings == []
+
+
+def test_js_zstd_running_size_guard_that_throws_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "zstd_loop_guard_raises.js")
+    assert findings == []
