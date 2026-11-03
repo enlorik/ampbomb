@@ -45,8 +45,13 @@ _BLOCK_KINDS = {"block", "statement_block"}
 
 _EMPTY_CHECK_RE = re.compile(
     r"(?i)(^not\s+{p}$)|(^!\s*{p}$)|(len\(\s*{p}\s*\)\s*==\s*0)|"
-    r"({p}\.length\s*===?\s*0)|({p}\s*==\s*(\[\]|\"\"|''|none|null))"
+    r"({p}\.length\s*===?\s*0)|({p}\s*==\s*(\[\]|\"\"|''))"
 )
+# Deliberately excludes `== None`/`== null`: this check is only ever
+# combined with `call_shrinks_param`'s slice/subscript shrink (`items[1:]`),
+# which can only ever produce an empty collection, never `None`/`null` - a
+# None-check guarding a slice-shrunk recursion never actually fires and the
+# recursion is genuinely unbounded.
 
 @dataclass
 class FunctionInfo:
@@ -540,32 +545,73 @@ def _is_early_exit(node, source: bytes) -> bool:
     maybe: return` only exits when both conditions hold) - walk the actual
     structure instead so an exit that isn't actually guaranteed can't be
     mistaken for one that is. `source` is unused; kept for call-site
-    compatibility."""
-    if node is None:
-        return False
-    if node.type in _EXIT_STATEMENT_KINDS:
-        return True
-    if node.type in _BLOCK_KINDS:
-        return any(_is_early_exit(child, source) for child in node.named_children)
-    if node.type == "if_statement":
-        if not _is_early_exit(node.child_by_field_name("consequence"), source):
-            return False
-        alternatives = node.children_by_field_name("alternative")
-        # A Python if/elif/.../elif with no final else has a nonempty
-        # alternatives list even though every condition could end up
-        # false and fall straight through - only a chain that actually
-        # ends in an else_clause has covered every case. (A JS/TS chained
-        # `else if` always nests as a single else_clause wrapping its own
-        # if_statement, so this list never has more than one entry there
-        # and the same check applies uniformly.)
-        if not alternatives or alternatives[-1].type != "else_clause":
-            return False
-        return all(_is_early_exit(alt, source) for alt in alternatives)
-    if node.type == "elif_clause":
-        return _is_early_exit(node.child_by_field_name("consequence"), source)
-    if node.type == "else_clause":
-        return _is_early_exit(_else_body(node), source)
-    return False
+    compatibility.
+
+    Implemented as an explicit stack rather than direct recursion, the
+    same reason `_evaluate_condition` was: an early-exit branch built from
+    hundreds of nested `if`/`else` blocks nests this deep enough to
+    exceed Python's own call-stack recursion limit, which must not crash
+    the whole scan for one source file."""
+    # Work-stack entries are ("eval", node) to compute one node's result,
+    # or ("and"/"or", count) to pop `count` just-computed results off
+    # `results` and push their combination back on. Pushing a combiner
+    # before its operands (in reverse, so they come off the work stack -
+    # and land in `results` - in their original order) reproduces the
+    # same evaluate-then-combine order the direct-recursion version used.
+    work: list = [("eval", node)]
+    results: list[bool] = []
+
+    while work:
+        tag, payload = work.pop()
+        if tag == "and":
+            values = [results.pop() for _ in range(payload)]
+            results.append(all(values))
+            continue
+        if tag == "or":
+            values = [results.pop() for _ in range(payload)]
+            results.append(any(values))
+            continue
+
+        current = payload
+        if current is None:
+            results.append(False)
+            continue
+        if current.type in _EXIT_STATEMENT_KINDS:
+            results.append(True)
+            continue
+        if current.type in _BLOCK_KINDS:
+            children = current.named_children
+            work.append(("or", len(children)))
+            for child in reversed(children):
+                work.append(("eval", child))
+            continue
+        if current.type == "if_statement":
+            alternatives = current.children_by_field_name("alternative")
+            # A Python if/elif/.../elif with no final else has a nonempty
+            # alternatives list even though every condition could end up
+            # false and fall straight through - only a chain that
+            # actually ends in an else_clause has covered every case. (A
+            # JS/TS chained `else if` always nests as a single
+            # else_clause wrapping its own if_statement, so this list
+            # never has more than one entry there and the same check
+            # applies uniformly.)
+            if not alternatives or alternatives[-1].type != "else_clause":
+                results.append(False)
+                continue
+            operands = [current.child_by_field_name("consequence"), *alternatives]
+            work.append(("and", len(operands)))
+            for operand in reversed(operands):
+                work.append(("eval", operand))
+            continue
+        if current.type == "elif_clause":
+            work.append(("eval", current.child_by_field_name("consequence")))
+            continue
+        if current.type == "else_clause":
+            work.append(("eval", _else_body(current)))
+            continue
+        results.append(False)
+
+    return results.pop()
 
 
 _FLIPPED_OPERATOR = {
@@ -717,10 +763,17 @@ def _find_guard_sites(function_node, call_node, source: bytes):
                         break
 
         if guard_condition is None:
+            # Check the cheap, O(path-length) sibling test before the
+            # O(subtree-size) `_is_early_exit` walk: most if-statements in
+            # a deeply nested body aren't siblings on the call's own path
+            # at all, and evaluating `_is_early_exit` on every one of them
+            # regardless - rather than short-circuiting on the sibling
+            # check first - turns one nested guard chain into O(depth^2)
+            # work across this whole `_walk_own_scope` loop.
             if (
                 consequence is not None
-                and _is_early_exit(consequence, source)
                 and _is_sibling_guard_before_call(node, path_blocks)
+                and _is_early_exit(consequence, source)
             ):
                 guard_condition, wraps_call, negate = condition, False, False
             else:
@@ -910,6 +963,29 @@ def _position_matches_callee_param(
     return position < len(callee_params) and callee_params[position] == variable
 
 
+def _resolve_call_argument(args, position: int, variable: str, source: bytes):
+    """The argument node actually bound to parameter `variable` (whose
+    declared position is `position`) on a call's argument list. Resolves
+    Python's `name=value` keyword arguments by name first - `f(n=n + 1)`
+    binds to `n` wherever it appears in the call, not by its position in
+    the argument list - then falls back to `position`'s index among the
+    remaining positional-only arguments (valid call syntax never puts a
+    positional argument after a keyword one, so filtering keyword
+    arguments out first doesn't shift any positional argument's own
+    index)."""
+    positional = []
+    for arg in args:
+        if arg.type == "keyword_argument":
+            name_node = arg.child_by_field_name("name")
+            if name_node is not None and _text(name_node, source) == variable:
+                return arg.child_by_field_name("value")
+        else:
+            positional.append(arg)
+    if position < len(positional):
+        return positional[position]
+    return None
+
+
 def _call_argument_at_own_position(function_node, call_node, variable: str, source: bytes):
     """The argument node bound to `variable`'s own parameter position on
     `call_node`, or None if `variable` isn't a parameter of
@@ -925,9 +1001,7 @@ def _call_argument_at_own_position(function_node, call_node, variable: str, sour
     position = params.index(variable)
     args_node = call_node.child_by_field_name("arguments")
     args = args_node.named_children if args_node is not None else []
-    if position >= len(args):
-        return None
-    return args[position]
+    return _resolve_call_argument(args, position, variable, source)
 
 
 def _call_preserves_param(function_node, callee_node, call_node, variable: str, source: bytes) -> bool:
@@ -1294,11 +1368,8 @@ def call_argument_increments(
         return False
     params = _ordered_parameter_names(function_node, source)
     position = params.index(variable)
-    args = args_node.named_children
-    if position >= len(args):
-        return False
-    arg = args[position]
-    if arg.type not in _BINARY_KINDS:
+    arg = _resolve_call_argument(args_node.named_children, position, variable, source)
+    if arg is None or arg.type not in _BINARY_KINDS:
         return False
     if not _binary_step_matches_delta(arg, source, expected_delta):
         return False
@@ -1408,11 +1479,10 @@ def call_shrinks_param(
         if param not in ordered_params:
             continue
         position = ordered_params.index(param)
-        if position >= len(args):
-            continue
         if not _position_matches_callee_param(function_node, callee_node, param, source):
             continue
-        if _arg_is_shrink_of(args[position], param, source):
+        arg = _resolve_call_argument(args, position, param, source)
+        if arg is not None and _arg_is_shrink_of(arg, param, source):
             return True
     return False
 

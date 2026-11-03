@@ -623,6 +623,54 @@ def test_mutual_recursion_with_oscillating_direction_is_flagged():
     assert all(f.confidence == "high" for f in findings)
 
 
+def test_null_check_guarding_a_slice_shrink_is_flagged():
+    # `if items == None: return` then `return f(items[1:])` - slicing a
+    # list can only ever produce `[]`, never `None`, so this guard never
+    # fires no matter how many times the recursion runs. A None/null
+    # check must not be treated as equivalent to the emptiness check a
+    # slice-shrink base case actually needs.
+    findings = _run(_TESTDATA / "vulnerable" / "null_check_guarding_a_slice_shrink.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_keyword_argument_advancing_the_counter_is_not_flagged():
+    # `return f(n=n + 1)` passes the same step as the positional
+    # `f(n + 1)`, just spelled as a keyword argument - which binds to `n`
+    # by name, not by position in the call's argument list, and must be
+    # recognized as the same real progress.
+    findings = _run(_TESTDATA / "safe" / "keyword_argument_bounded.py")
+    assert findings == []
+
+
+def test_deeply_nested_early_exit_branch_does_not_crash_the_scanner(tmp_path):
+    # The *consequence* of a guard - not the condition this time - built
+    # from ~1,200 nested, exhaustive `if`/`else` blocks. `_is_early_exit`
+    # walks that structure to confirm every path through it actually
+    # exits; doing that recursively nests deep enough to exceed Python's
+    # own call-stack recursion limit, the same crash `_evaluate_condition`
+    # already had to be made iterative to avoid.
+    depth = 1200
+    lines = []
+    for level in range(depth):
+        indent = "        " + "    " * level
+        lines.append(f"{indent}if flag:")
+        lines.append(f"{indent}    return")
+        lines.append(f"{indent}else:")
+    lines.append("        " + "    " * depth + "return")
+    source = (
+        "def f(n=0, flag=False):\n    if n >= 10:\n"
+        + "\n".join(lines)
+        + "\n    return f(n + 1)\n"
+    )
+    source_path = tmp_path / "deeply_nested_early_exit.py"
+    source_path.write_text(source)
+
+    findings = RecursiveDepthCheck().run(source_path)
+
+    assert findings == []
+
+
 def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
     # A guard condition built from ~1,100 chained `or`s nests the boolean
     # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were
