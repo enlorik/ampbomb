@@ -39,9 +39,11 @@ _EMPTY_CHECK_RE = re.compile(
     r"({p}\.length\s*===?\s*0)|({p}\s*==\s*(\[\]|\"\"|''|none|null))"
 )
 
-# A function is identified by (enclosing class name or None, function name),
-# so that same-named methods on different classes in one file don't collide.
-FunctionKey = tuple[str | None, str]
+@dataclass
+class FunctionInfo:
+    name: str
+    class_name: str | None
+    enclosing_function: object | None
 
 
 @dataclass
@@ -123,7 +125,28 @@ def _contains(ancestor, node) -> bool:
     return ancestor.start_byte <= node.start_byte and node.end_byte <= ancestor.end_byte
 
 
+def _enclosing_function(node):
+    """Nearest enclosing function/method definition node, or None if
+    `node` sits directly at module scope. Used to resolve a bare call by
+    the same lexical-scoping rule a real interpreter would use: a nested
+    `def`/function expression is a local name in its *enclosing* function's
+    scope (not its own), which is exactly what lets it call itself
+    recursively by its own name."""
+    current = node.parent
+    while current is not None:
+        if current.type in _FUNCTION_KINDS:
+            return current
+        current = current.parent
+    return None
+
+
 def _enclosing_class_name(node) -> str | None:
+    """The class this function is a *direct* method of - stopping at the
+    first enclosing function boundary, not just the first enclosing class.
+    Without that stop, a plain closure nested inside a method would be
+    misattributed to the class several levels up, and could collide with
+    an unrelated same-named sibling method in that class's own method
+    table."""
     current = node.parent
     while current is not None:
         if current.type in _CLASS_KINDS:
@@ -131,41 +154,90 @@ def _enclosing_class_name(node) -> str | None:
             if name_node is not None:
                 return _text_of_identifier(name_node)
             return None
+        if current.type in _FUNCTION_KINDS:
+            return None
         current = current.parent
     return None
 
 
-def _display_name(key: FunctionKey) -> str:
-    scope, name = key
-    return f"{scope}.{name}" if scope else name
+def _display_name(class_name: str | None, name: str) -> str:
+    return f"{class_name}.{name}" if class_name else name
 
 
-def find_function_defs(root) -> dict[FunctionKey, object]:
-    functions: dict[FunctionKey, object] = {}
+def find_function_defs(root) -> dict[object, FunctionInfo]:
+    """Maps each function-definition NODE to its FunctionInfo. Keying by
+    the node itself - rather than by (class, name) - means two functions
+    that happen to share a name can never silently overwrite each other's
+    entry and drop out of the analysis: a module-level function and an
+    unrelated function nested inside some other function (or two functions
+    nested inside two different enclosing functions) are common in
+    recursive-descent parsers and must both stay independently visible."""
+    functions: dict[object, FunctionInfo] = {}
     for node in _walk(root):
         if node.type not in _FUNCTION_KINDS:
             continue
         name_node = node.child_by_field_name("name")
         if name_node is None:
             continue
-        key = (_enclosing_class_name(node), _text_of_identifier(name_node))
-        functions[key] = node
+        functions[node] = FunctionInfo(
+            name=_text_of_identifier(name_node),
+            class_name=_enclosing_class_name(node),
+            enclosing_function=_enclosing_function(node),
+        )
     return functions
 
 
-def _resolve_callee_key(
-    func_node, caller_scope: str | None, functions: dict[FunctionKey, object]
-) -> FunctionKey | None:
+def _build_lookup_indices(functions: dict[object, FunctionInfo]):
+    """Two name -> node indices built from the registry: `locals_by_scope`
+    maps each enclosing-function node (or None for module scope) to the
+    names directly defined in it, for resolving a bare call by walking the
+    caller's actual enclosing-scope chain outward; `methods_by_class` maps
+    each class name to its direct methods, for the permissive self./this.
+    fallback below."""
+    locals_by_scope: dict[object | None, dict[str, object]] = {}
+    methods_by_class: dict[str, dict[str, object]] = {}
+    for node, info in functions.items():
+        locals_by_scope.setdefault(info.enclosing_function, {})[info.name] = node
+        if info.class_name is not None:
+            methods_by_class.setdefault(info.class_name, {})[info.name] = node
+    return locals_by_scope, methods_by_class
+
+
+def _resolve_bare_name(name: str, caller_node, locals_by_scope: dict):
+    """Resolve a bare call from the caller's own enclosing-scope chain
+    outward: the caller's immediately enclosing function's locals first
+    (where the caller's own nested siblings - and the caller itself, since
+    a nested def is a local in its *parent's* scope - live), then that
+    scope's own enclosing function, and so on out to module scope. This is
+    what makes a nested helper's self-recursion resolve to itself instead
+    of colliding with an unrelated same-named function somewhere else in
+    the file."""
+    scope = _enclosing_function(caller_node)
+    while True:
+        bucket = locals_by_scope.get(scope)
+        if bucket and name in bucket:
+            return bucket[name]
+        if scope is None:
+            return None
+        scope = _enclosing_function(scope)
+
+
+def _resolve_callee_node(
+    func_node, caller_node, caller_class_name: str | None, locals_by_scope: dict, methods_by_class: dict
+):
     if func_node.type == "identifier":
         name = _text_of_identifier(func_node)
-        # A bare call resolves to a module-level function by that name, or
-        # (for calls made from inside a method without an explicit receiver,
-        # which Python/JS don't actually allow for same-class methods, but
-        # keeping this permissive costs nothing) a sibling in the same class.
-        if (None, name) in functions:
-            return (None, name)
-        if caller_scope is not None and (caller_scope, name) in functions:
-            return (caller_scope, name)
+        resolved = _resolve_bare_name(name, caller_node, locals_by_scope)
+        if resolved is not None:
+            return resolved
+        # For calls made from inside a method without an explicit receiver
+        # (which Python/JS don't actually allow for same-class methods, but
+        # keeping this permissive costs nothing), fall back to a sibling in
+        # the same class.
+        if caller_class_name is not None:
+            bucket = methods_by_class.get(caller_class_name)
+            if bucket and name in bucket:
+                return bucket[name]
         return None
     if func_node.type in ("attribute", "member_expression"):
         obj = func_node.child_by_field_name("object")
@@ -179,17 +251,17 @@ def _resolve_callee_key(
         # Only resolve self.foo()/this.foo() - calls through any other
         # receiver are ambiguous (could be any object with a same-named
         # method) and we'd rather miss them than misattribute a call.
-        if obj_text in _SELF_RECEIVER_NAMES and caller_scope is not None:
-            key = (caller_scope, name)
-            if key in functions:
-                return key
+        if obj_text in _SELF_RECEIVER_NAMES and caller_class_name is not None:
+            bucket = methods_by_class.get(caller_class_name)
+            if bucket and name in bucket:
+                return bucket[name]
         return None
     return None
 
 
 def find_call_sites(
-    function_node, caller_scope: str | None, functions: dict[FunctionKey, object]
-) -> list[tuple[FunctionKey, object]]:
+    function_node, caller_class_name: str | None, locals_by_scope: dict, methods_by_class: dict
+) -> list[tuple[object, object]]:
     body = function_node.child_by_field_name("body")
     if body is None:
         return []
@@ -200,9 +272,11 @@ def find_call_sites(
         func = node.child_by_field_name("function")
         if func is None:
             continue
-        key = _resolve_callee_key(func, caller_scope, functions)
-        if key is not None:
-            results.append((key, node))
+        callee = _resolve_callee_node(
+            func, function_node, caller_class_name, locals_by_scope, methods_by_class
+        )
+        if callee is not None:
+            results.append((callee, node))
     return results
 
 
@@ -212,11 +286,13 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
     enumerating every simple cycle, which is exponential on dense call
     graphs (a file where many functions all call each other)."""
     functions = find_function_defs(root)
-    call_edges: dict[FunctionKey, list[tuple[FunctionKey, object]]] = {
-        key: find_call_sites(node, key[0], functions) for key, node in functions.items()
+    locals_by_scope, methods_by_class = _build_lookup_indices(functions)
+    call_edges: dict[object, list[tuple[object, object]]] = {
+        node: find_call_sites(node, info.class_name, locals_by_scope, methods_by_class)
+        for node, info in functions.items()
     }
 
-    scc_id = _tarjan_scc({key: [callee for callee, _ in edges] for key, edges in call_edges.items()})
+    scc_id = _tarjan_scc({node: [callee for callee, _ in edges] for node, edges in call_edges.items()})
 
     recursive_calls: list[RecursiveCall] = []
     for caller, edges in call_edges.items():
@@ -226,10 +302,10 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
             if is_self_loop or same_scc:
                 recursive_calls.append(
                     RecursiveCall(
-                        caller_display=_display_name(caller),
-                        callee_display=_display_name(callee),
+                        caller_display=_display_name(functions[caller].class_name, functions[caller].name),
+                        callee_display=_display_name(functions[callee].class_name, functions[callee].name),
                         call_node=call_node,
-                        function_node=functions[caller],
+                        function_node=caller,
                     )
                 )
     return recursive_calls

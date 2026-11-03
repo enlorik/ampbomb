@@ -314,6 +314,29 @@ def test_base_case_check_inside_unrelated_loop_is_still_flagged():
     assert findings[0].confidence == "high"
 
 
+def test_nested_helper_same_name_as_module_function_does_not_collide():
+    # A module-level `helper` and an unrelated `helper` nested inside
+    # `outer` share a name but nothing else. Keying the function registry
+    # by (class, name) alone would let the second one silently overwrite
+    # the first's entry, dropping it from the call graph entirely - only
+    # the nested, genuinely unguarded one should be flagged; the properly
+    # guarded module-level one must still be analyzed and cleared.
+    findings = _run(_TESTDATA / "vulnerable" / "nested_vs_module_name_collision.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+    assert findings[0].line == 3
+
+
+def test_nested_helpers_with_same_name_in_different_functions_do_not_collide():
+    # Same collision shape, but both `helper`s are nested - one inside
+    # `outer_a` (unguarded), one inside `outer_b` (guarded). Each must
+    # resolve its own recursive call to itself, not to the other.
+    findings = _run(_TESTDATA / "vulnerable" / "nested_vs_nested_name_collision.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+    assert findings[0].line == 3
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
