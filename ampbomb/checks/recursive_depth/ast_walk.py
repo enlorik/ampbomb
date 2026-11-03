@@ -423,6 +423,21 @@ def module_level_numeric_constants(root, source: bytes) -> set[str]:
     return names
 
 
+def _else_body(else_clause):
+    """The statement/block an `else_clause` guards. tree-sitter-python's
+    else_clause names this child with a "body" field, but
+    tree-sitter-javascript/typescript's else_clause has no named fields at
+    all - it's just `else` followed by one positional child (a block, or a
+    nested if_statement for `else if`). Falling back to the field name
+    alone silently returns None for every JS/TS else-branch, making that
+    whole guard shape invisible in those languages."""
+    body = else_clause.child_by_field_name("body")
+    if body is not None:
+        return body
+    named = else_clause.named_children
+    return named[0] if len(named) == 1 else None
+
+
 def _is_early_exit(node, source: bytes) -> bool:
     """True if every control-flow path through `node` ends in an early
     exit (return/raise/throw/break) rather than falling through. A plain
@@ -448,7 +463,7 @@ def _is_early_exit(node, source: bytes) -> bool:
     if node.type == "elif_clause":
         return _is_early_exit(node.child_by_field_name("consequence"), source)
     if node.type == "else_clause":
-        return _is_early_exit(node.child_by_field_name("body"), source)
+        return _is_early_exit(_else_body(node), source)
     return False
 
 
@@ -595,7 +610,7 @@ def _find_guard_sites(function_node, call_node, source: bytes):
                     if alt_condition is not None:
                         preceding_condition = alt_condition
                 elif alt.type == "else_clause":
-                    alt_body = alt.child_by_field_name("body")
+                    alt_body = _else_body(alt)
                     if alt_body is not None and _contains(alt_body, call_node):
                         guard_condition, wraps_call, negate = preceding_condition, True, True
                         break

@@ -356,6 +356,27 @@ def test_js_increment_operator_guard_is_not_flagged():
     assert findings == []
 
 
+def test_js_else_branch_with_real_bound_is_not_flagged():
+    # tree-sitter-javascript's else_clause has no "body" field at all
+    # (unlike Python's), so resolving the else-branch's statement by field
+    # name alone silently returns None in JS/TS - the call-in-else-branch
+    # guard shape this check specifically set out to handle (see
+    # f8f0444) was invisible in the two languages it was never tested in.
+    findings = _run(_TESTDATA / "safe" / "else_branch_bounded.js")
+    assert findings == []
+
+
+def test_js_else_branch_without_real_bound_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "else_branch_unbounded.js")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_ts_else_branch_with_real_bound_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "else_branch_bounded.ts")
+    assert findings == []
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
