@@ -4,19 +4,42 @@ import re
 # ((a+){2,}) as with +/* ((a+)+) - both repeat a sub-pattern that can itself
 # match the empty string or backtrack internally an unbounded number of
 # times.
-_REPEAT = r'(?:[+*]|\{\d+,?\d*\})'
+_REPEAT_RE = re.compile(r'[+*]|\{\d+,?\d*\}')
+_INNER_SUSPICIOUS_RE = re.compile(r'[+*]|\{\d+,?\d*\}|\|')
 
-# Structural shapes that commonly cause catastrophic backtracking. This is a
-# cheap pre-filter only: a match here means "maybe vulnerable", never
-# "confirmed" — confirmation comes from automata.py or timing.py.
-SUSPICIOUS_RE = re.compile(
-    rf'\([^)]*[+*][^)]*\){_REPEAT}'   # (a+)+ / (a*)* / (a+){{2,}} style
-    rf'|\([^)]*\|[^)]*\){_REPEAT}'    # (a|b)+ / (a|b){{2,}} style
-    rf'|\(\.[*+]\){_REPEAT}'          # (.*)+ / (.*){{2,}} style
-    r'|\[[^\]]+\][+*]\s*[+*]'        # [abc]++ style
-    r'|\.[*+][^|)]{0,5}\.[*+]'       # .*.* style
+# Structural shapes that commonly cause catastrophic backtracking and don't
+# involve a parenthesized group at all. This is a cheap pre-filter only: a
+# match here means "maybe vulnerable", never "confirmed" — confirmation
+# comes from automata.py or timing.py.
+_NON_GROUP_SUSPICIOUS_RE = re.compile(
+    r'\[[^\]]+\][+*]\s*[+*]'        # [abc]++ style
+    r'|\.[*+][^|)]{0,5}\.[*+]'      # .*.* style
 )
 
 
+def _has_suspicious_group(pattern: str) -> bool:
+    # A group that can itself backtrack ambiguously (via a nested quantifier
+    # or alternation) and is then repeated is the classic catastrophic-
+    # backtracking shape, however deeply that ambiguity is nested inside the
+    # group - ((ab)+)+ is just as vulnerable as (a+)+. Scanning with a
+    # balanced-paren stack (instead of a `[^)]*` regex fragment) means an
+    # inner group's closing paren doesn't prematurely end the search.
+    starts = []
+    for i, char in enumerate(pattern):
+        if char == '(':
+            starts.append(i)
+        elif char == ')':
+            if not starts:
+                continue
+            start = starts.pop()
+            if _REPEAT_RE.match(pattern, i + 1) and _INNER_SUSPICIOUS_RE.search(
+                pattern[start + 1 : i]
+            ):
+                return True
+    return False
+
+
 def is_suspicious(pattern: str) -> bool:
-    return bool(SUSPICIOUS_RE.search(pattern))
+    return _has_suspicious_group(pattern) or bool(
+        _NON_GROUP_SUSPICIOUS_RE.search(pattern)
+    )
