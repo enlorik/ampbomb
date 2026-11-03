@@ -722,17 +722,23 @@ def call_argument_increments(call_node, variable: str, source: bytes, expected_d
     return False
 
 
-def base_case_guarded_params(function_node, before_byte: int, source: bytes) -> set[str]:
+def base_case_guarded_params(function_node, call_node, source: bytes) -> set[str]:
     """Parameter names that have an emptiness/length base-case check (with an
-    early return/raise) in the function body before `before_byte`."""
+    early return/raise) that's a genuine block-level sibling on the path
+    to `call_node` - the same sibling-path requirement the main guard walk
+    enforces (see `_is_sibling_guard_before_call`), and for the same
+    reason: a base-case check nested one level inside some other, unrelated
+    branch or loop may never run on the way to the call and must not be
+    mistaken for one that does."""
     params = set(parameter_names_with_numeric_defaults(function_node, source))
     body = function_node.child_by_field_name("body")
     if body is None or not params:
         return set()
+    path_blocks = list(_blocks_on_path_to_call(call_node, body))
 
     guarded = set()
     for node in _walk_own_scope(body):
-        if node.start_byte >= before_byte or node.type != "if_statement":
+        if node.type != "if_statement" or not _is_sibling_guard_before_call(node, path_blocks):
             continue
         condition = node.child_by_field_name("condition")
         consequence = node.child_by_field_name("consequence")

@@ -294,6 +294,26 @@ def test_or_wrap_guard_is_not_flagged_when_both_bounds_confirmed():
     assert findings == []
 
 
+def test_base_case_check_inside_unrelated_branch_is_still_flagged():
+    # The `if not items: return` base case only runs when `flag` is also
+    # true; when `flag` is False the call after the outer if is reached
+    # completely unconditionally, even though `items` does shrink on every
+    # call. The same sibling-path requirement that applies to numeric
+    # counter guards has to apply to the shrinking-input base case too.
+    findings = _run(_TESTDATA / "vulnerable" / "base_case_inside_unrelated_branch.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_base_case_check_inside_unrelated_loop_is_still_flagged():
+    # Same gap, different shape: the base-case check lives inside a
+    # for-loop body that may run zero iterations (or never with `items`
+    # empty), while the call sits after the loop and is reached regardless.
+    findings = _run(_TESTDATA / "vulnerable" / "base_case_inside_unrelated_loop.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle

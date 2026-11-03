@@ -62,9 +62,7 @@ def _assess_guard(recursive_call, module_constants: set[str], source: bytes) -> 
     if result == "confirmed":
         return None
 
-    base_case_params = ast_walk.base_case_guarded_params(
-        function_node, call_node.start_byte, source
-    )
+    base_case_params = ast_walk.base_case_guarded_params(function_node, call_node, source)
     if base_case_params and ast_walk.call_shrinks_param(call_node, base_case_params, source):
         return None
 
