@@ -39,6 +39,15 @@ def test_single_quantified_atom_is_not_suspicious():
     assert not is_suspicious("a+")
 
 
+def test_single_quantified_atom_is_suspicious_when_unanchored():
+    # A pinned match (match/fullmatch) only ever tries one start position,
+    # so a lone quantifier can't be quadratic. An unanchored search retries
+    # at every position, which is itself enough to make even this simple
+    # shape worth confirming.
+    assert is_suspicious("a+$", unanchored=True)
+    assert not is_suspicious("a+$")
+
+
 def test_closing_bracket_inside_character_class_does_not_break_group_tracking():
     # The `)` inside `[a)]` is a literal character, not a group delimiter -
     # treating it as one pops the real group too early and the actual

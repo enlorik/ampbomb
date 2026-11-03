@@ -29,7 +29,9 @@ class RedosCheck(Check):
         for extracted in extractors.extract_from_file(file_path):
             if extracted.language in _NON_BACKTRACKING_LANGUAGES:
                 continue
-            if not heuristic.is_suspicious(extracted.pattern):
+            if not heuristic.is_suspicious(
+                extracted.pattern, unanchored=extracted.unanchored_search
+            ):
                 continue
 
             try:

@@ -77,9 +77,17 @@ def _has_suspicious_group(pattern: str) -> bool:
     return False
 
 
-def is_suspicious(pattern: str) -> bool:
-    return (
+def is_suspicious(pattern: str, unanchored: bool = False) -> bool:
+    if (
         _has_suspicious_group(pattern)
         or bool(_NON_GROUP_SUSPICIOUS_RE.search(pattern))
         or bool(_ADJACENT_REPEATS_RE.search(pattern))
-    )
+    ):
+        return True
+    # An unanchored search retries the whole pattern at every input
+    # position, so even a single quantified atom with no internal ambiguity
+    # (a+$) can be quadratic: each of the O(n) start positions scans forward
+    # over the repeated atom before failing. That shape isn't suspicious
+    # when matching is pinned to a fixed start (match/fullmatch), since
+    # there's only ever one position to try.
+    return unanchored and bool(_REPEAT_RE.search(pattern))

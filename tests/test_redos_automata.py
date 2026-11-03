@@ -132,6 +132,25 @@ def test_go_and_rust_patterns_are_never_flagged_even_if_catastrophic():
     assert "validator.rs" not in flagged_files
 
 
+def test_single_quantified_atom_passes_heuristic_when_unanchored_and_is_flagged():
+    # \d+$ has no nested group or adjacent-atom shape at all, but re.search
+    # retries the match starting at every position, so each of the O(n)
+    # start positions scans forward over the whole run of digits before
+    # failing - confirmed directly: re.search(r"\d+$", "0"*30000) is
+    # quadratic in practice even though the same pattern is linear under
+    # re.match/re.fullmatch (only one start position to try).
+    from ampbomb.checks.redos.heuristic import is_suspicious
+
+    pattern = r"\d+$"
+    assert not is_suspicious(pattern)
+    assert is_suspicious(pattern, unanchored=True)
+
+    result = automata.check_pattern(pattern, anchor=False)
+
+    assert result.vulnerable is True
+    assert result.attack_string
+
+
 def test_vulnerable_fixtures_are_flagged():
     findings = scanner.scan(TESTDATA_ROOT / "vulnerable")
 
@@ -142,6 +161,7 @@ def test_vulnerable_fixtures_are_flagged():
         "validator.rb",
         "Validator.java",
         "unicode_word_class.py",
+        "trailing_digits_search.py",
     }
 
 
