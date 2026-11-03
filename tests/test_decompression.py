@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 from ampbomb.checks.decompression.check import DecompressionBombCheck
@@ -146,3 +147,30 @@ def test_js_brotli_with_max_output_length_is_not_flagged():
 def test_brotli_from_import_constructor_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "brotli_from_import.py")
     assert len(findings) == 1
+
+
+def test_max_output_length_set_to_undefined_does_not_suppress_the_finding():
+    findings = _run(_TESTDATA / "vulnerable" / "brotli_max_output_length_undefined.js")
+    assert len(findings) == 1
+
+
+def test_unrelated_decompress_method_is_not_misclassified_as_zstd():
+    findings = _run(_TESTDATA / "safe" / "zstd_unrelated_decompress_method.js")
+    assert findings == []
+
+
+def test_scanning_many_unrelated_functions_does_not_blow_up(tmp_path):
+    # Rescanning the whole file for every attribute call (including
+    # unrelated ones like logger.info()) made this quadratic - 500 simple
+    # functions used to take ~8.6s.
+    n = 500
+    functions = "\n\n".join(f'def f{i}():\n    logger.info("hi {i}")' for i in range(n))
+    source_path = tmp_path / "many_functions.py"
+    source_path.write_text(f"import brotli\n\n{functions}\n")
+
+    start = time.monotonic()
+    findings = DecompressionBombCheck().run(source_path)
+    elapsed = time.monotonic() - start
+
+    assert elapsed < 2.0
+    assert findings == []

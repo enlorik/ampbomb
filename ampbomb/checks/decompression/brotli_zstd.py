@@ -25,14 +25,19 @@ _ZSTD_CTOR_NAMES = {"decompressobj"}
 _JS_BROTLI_HINT = re.compile(r"brotliDecompress")
 _JS_ZSTD_HINT = re.compile(r"@mongodb-js/zstd")
 _JS_BROTLI_CALL_RE = re.compile(r"brotliDecompress(?:Sync)?\s*\(")
-_JS_ZSTD_CALL_RE = re.compile(r"\bdecompress\s*\(")
+# Excludes a preceding "." so a call on an unrelated object (customCodec
+# .decompress(...)) isn't mistaken for the @mongodb-js/zstd package's own
+# bare `decompress` export, which is always called unqualified.
+_JS_ZSTD_CALL_RE = re.compile(r"(?<!\.)\bdecompress\s*\(")
 # Node's BROTLI_DECODER_PARAM_LARGE_WINDOW only enables large-window decoding;
 # it is not a size cap, so it must never suppress a finding on its own.
 # maxOutputLength, by contrast, really does throw once decompressed output
-# exceeds it, so it's a genuine cap - but only for the call it's passed to.
+# exceeds it, so it's a genuine cap - but only for the call it's passed to,
+# and only when it's actually set to something (not left `undefined`, and
+# not just the bare identifier showing up as some unrelated argument).
 _JS_SIZE_ACCUM_RE = re.compile(r"\b(\w+)\s*\+=\s*[^;\n]*\.length\b")
 _JS_TERMINATOR_RE = re.compile(r"\b(?:break|return|throw)\b")
-_JS_MAX_OUTPUT_LENGTH_RE = re.compile(r"maxOutputLength")
+_JS_MAX_OUTPUT_LENGTH_RE = re.compile(r"maxOutputLength\s*:\s*(?!undefined\b)\S")
 
 
 def analyze(file_path: Path) -> list[Finding]:
@@ -56,32 +61,40 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     if not uses_brotli and not uses_zstd:
         return []
 
+    scope_by_node, loop_by_node = _build_containment_index(tree)
+    brotli_names_cache: dict[ast.AST, set[str]] = {}
+    zstd_names_cache: dict[ast.AST, set[str]] = {}
+
     findings = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
+        attr = node.func.attr
+        if attr not in _BROTLI_METHODS and attr != _ZSTD_METHOD:
+            continue
 
         receiver_name = _name_of(node.func.value)
-        scope = _enclosing_scope(tree, node)
+        scope = scope_by_node[node]
 
         library = None
-        if (
-            uses_brotli
-            and node.func.attr in _BROTLI_METHODS
-            and receiver_name in _decompressor_names(scope, _BROTLI_CTOR_NAMES)
-        ):
-            library = "brotli"
-        if (
-            library is None
-            and uses_zstd
-            and node.func.attr == _ZSTD_METHOD
-            and receiver_name in _decompressor_names(scope, _ZSTD_CTOR_NAMES)
-        ):
-            library = "zstandard"
+        if uses_brotli and attr in _BROTLI_METHODS:
+            names = brotli_names_cache.get(scope)
+            if names is None:
+                names = _decompressor_names(scope, _BROTLI_CTOR_NAMES)
+                brotli_names_cache[scope] = names
+            if receiver_name in names:
+                library = "brotli"
+        if library is None and uses_zstd and attr == _ZSTD_METHOD:
+            names = zstd_names_cache.get(scope)
+            if names is None:
+                names = _decompressor_names(scope, _ZSTD_CTOR_NAMES)
+                zstd_names_cache[scope] = names
+            if receiver_name in names:
+                library = "zstandard"
         if library is None:
             continue
 
-        loop = _enclosing_loop(tree, node)
+        loop = loop_by_node[node]
         if loop is not None and _loop_has_running_size_guard(loop):
             continue
 
@@ -131,24 +144,26 @@ def _decompressor_names(scope: ast.AST, ctor_names: set[str]) -> set[str]:
     return names
 
 
-def _enclosing_scope(tree: ast.AST, call_node: ast.Call) -> ast.AST:
-    scope = tree
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-            n is call_node for n in ast.walk(node)
-        ):
-            scope = node
-    return scope
-
-
-def _enclosing_loop(tree: ast.AST, call_node: ast.Call) -> ast.AST | None:
-    loop = None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.For, ast.While)) and any(
-            n is call_node for n in ast.walk(node)
-        ):
-            loop = node
-    return loop
+def _build_containment_index(
+    tree: ast.AST,
+) -> tuple[dict[ast.AST, ast.AST], dict[ast.AST, ast.AST | None]]:
+    """Map every node to its nearest enclosing function (or the module root)
+    and its nearest enclosing for/while loop (or None), in one linear pass
+    instead of a fresh whole-tree walk per call site - re-walking per call
+    turned this check quadratic on files with many unrelated calls (500
+    simple functions took ~8.6s, 1000 took ~33.6s)."""
+    scope_by_node: dict[ast.AST, ast.AST] = {}
+    loop_by_node: dict[ast.AST, ast.AST | None] = {}
+    stack: list[tuple[ast.AST, ast.AST, ast.AST | None]] = [(tree, tree, None)]
+    while stack:
+        node, scope, loop = stack.pop()
+        scope_by_node[node] = scope
+        loop_by_node[node] = loop
+        next_scope = node if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
+        next_loop = node if isinstance(node, (ast.For, ast.While)) else loop
+        for child in ast.iter_child_nodes(node):
+            stack.append((child, next_scope, next_loop))
+    return scope_by_node, loop_by_node
 
 
 def _loop_has_running_size_guard(loop: ast.AST) -> bool:
