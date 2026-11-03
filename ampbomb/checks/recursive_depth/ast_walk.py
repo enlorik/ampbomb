@@ -11,7 +11,13 @@ _PY_LANGUAGE = tree_sitter.Language(tspython.language())
 _JS_LANGUAGE = tree_sitter.Language(tsjavascript.language())
 _TS_LANGUAGE = tree_sitter.Language(tstypescript.language_typescript())
 
-_FUNCTION_KINDS = {"function_definition", "function_declaration", "method_definition"}
+_FUNCTION_KINDS = {
+    "function_definition",
+    "function_declaration",
+    "method_definition",
+    "arrow_function",
+    "function_expression",
+}
 _CLASS_KINDS = {"class_definition", "class_declaration"}
 _CALL_KINDS = {"call", "call_expression"}
 _COMPARISON_OPERATORS = {"<", ">", "<=", ">=", "==", "!=", "===", "!=="}
@@ -30,6 +36,7 @@ _DEFAULT_PARAM_KINDS = {
     "assignment_pattern",
     "required_parameter",
     "optional_parameter",
+    "typed_default_parameter",
 }
 _DECLARATOR_KINDS = {"variable_declarator"}
 _SELF_RECEIVER_NAMES = {"self", "this"}
@@ -175,6 +182,25 @@ def _display_name(class_name: str | None, name: str) -> str:
     return f"{class_name}.{name}" if class_name else name
 
 
+def _declared_name(node) -> str | None:
+    """For a JS/TS `arrow_function`/`function_expression`, which carry no
+    "name" field of their own, the name it's actually callable by: the
+    variable it's directly assigned to (`const walk = (x) => ...` /
+    `const walk = function(x) { ... }`). Returns None for every other
+    shape (an anonymous callback passed straight to `.map(...)`, say) -
+    there's no name for a bare recursive call to resolve to in that case
+    anyway, so it's correctly left out of the call graph."""
+    parent = node.parent
+    if parent is None or parent.type not in _DECLARATOR_KINDS:
+        return None
+    if parent.child_by_field_name("value") != node:
+        return None
+    name_node = parent.child_by_field_name("name")
+    if name_node is None or name_node.type != "identifier":
+        return None
+    return _text_of_identifier(name_node)
+
+
 def find_function_defs(root) -> dict[object, FunctionInfo]:
     """Maps each function-definition NODE to its FunctionInfo. Keying by
     the node itself - rather than by (class, name) - means two functions
@@ -188,10 +214,11 @@ def find_function_defs(root) -> dict[object, FunctionInfo]:
         if node.type not in _FUNCTION_KINDS:
             continue
         name_node = node.child_by_field_name("name")
-        if name_node is None:
+        name = _text_of_identifier(name_node) if name_node is not None else _declared_name(node)
+        if name is None:
             continue
         functions[node] = FunctionInfo(
-            name=_text_of_identifier(name_node),
+            name=name,
             class_name=_enclosing_class_name(node),
             enclosing_function=_enclosing_function(node),
         )
@@ -392,6 +419,17 @@ def _tarjan_scc(graph: dict) -> dict:
     return scc_id
 
 
+def _typed_parameter_name_node(node):
+    """tree-sitter-python's `typed_parameter` (an annotated parameter with
+    no default, e.g. `n: int`) carries no field names at all - unlike
+    `typed_default_parameter`, which does - so the identifier has to be
+    found positionally instead."""
+    for child in node.children:
+        if child.type == "identifier":
+            return child
+    return None
+
+
 def parameter_names_with_numeric_defaults(function_node, source: bytes) -> dict[str, bool]:
     """Maps parameter name -> True if it has a numeric default (a statically
     known bound), False if it's a plain parameter with no default."""
@@ -402,11 +440,16 @@ def parameter_names_with_numeric_defaults(function_node, source: bytes) -> dict[
     for child in params_node.children:
         if child.type == "identifier":
             result[_text(child, source)] = False
+        elif child.type == "typed_parameter":
+            name_node = _typed_parameter_name_node(child)
+            if name_node is not None:
+                result[_text(name_node, source)] = False
         elif child.type in _DEFAULT_PARAM_KINDS:
-            # Python's default_parameter uses name/value fields; JS's
-            # assignment_pattern (for default params) uses left/right;
-            # TypeScript's required_parameter/optional_parameter (used for
-            # every typed parameter, defaulted or not) uses pattern/value.
+            # Python's default_parameter/typed_default_parameter uses
+            # name/value fields; JS's assignment_pattern (for default
+            # params) uses left/right; TypeScript's
+            # required_parameter/optional_parameter (used for every typed
+            # parameter, defaulted or not) uses pattern/value.
             name_node = (
                 child.child_by_field_name("name")
                 or child.child_by_field_name("left")
@@ -433,6 +476,8 @@ def _ordered_parameter_names(function_node, source: bytes) -> list[str]:
         name_node = None
         if child.type == "identifier":
             name_node = child
+        elif child.type == "typed_parameter":
+            name_node = _typed_parameter_name_node(child)
         elif child.type in _DEFAULT_PARAM_KINDS:
             name_node = (
                 child.child_by_field_name("name")
@@ -691,12 +736,28 @@ def _worse_result(a: str, b: str) -> str:
     return a if _GUARD_RESULT_RANK[a] <= _GUARD_RESULT_RANK[b] else b
 
 
+def _is_chained_comparison(node) -> bool:
+    """True for a Python chained comparison like `a >= b >= c`, which
+    tree-sitter represents as a single `comparison_operator` with more
+    than one operator token among its children rather than two nested
+    binary nodes. `_left_right`'s first/last-child fallback would then
+    silently pair `a` with `c` under the first operator it finds, reading
+    `a >= b >= c` as the single comparison `a >= c` and ignoring that
+    `b >= c` might never hold. Each adjacent pair is actually ANDed
+    together, not collapsible into one bound check, so a chain like this
+    is left unconfirmed rather than risk confirming termination on only
+    part of what the condition actually requires."""
+    return node.type == "comparison_operator" and (
+        sum(1 for child in node.children if child.type in _COMPARISON_OPERATORS) > 1
+    )
+
+
 def _evaluate_condition(node, wraps_call: bool, negated: bool, source: bytes, leaf_fn) -> str:
-    """Recursively evaluate whether `node` guarantees eventual termination
-    of the call it gates, returning "confirmed" (every comparison this
-    guard structurally depends on has a statically-confirmed bound),
-    "found" (the comparisons line up and move the right direction, but at
-    least one bound can't be confirmed statically), or "invalid" (this
+    """Evaluate whether `node` guarantees eventual termination of the call
+    it gates, returning "confirmed" (every comparison this guard
+    structurally depends on has a statically-confirmed bound), "found"
+    (the comparisons line up and move the right direction, but at least
+    one bound can't be confirmed statically), or "invalid" (this
     expression - or something it unconditionally depends on - offers no
     termination guarantee at all).
 
@@ -718,49 +779,155 @@ def _evaluate_condition(node, wraps_call: bool, negated: bool, source: bytes, le
     Morgan's) by flipping the effective and/or-ness at that node while
     leaving `negated` to flip each leaf's own comparison operator, exactly
     as for a `not`/`!` wrapping a bare comparison.
+
+    Implemented as an explicit stack rather than direct recursion: a
+    condition built from a few thousand chained `or`s - unusual code, but
+    not invalid code - nests this deep enough to exceed Python's own
+    call-stack recursion limit, which must not crash the whole scan for
+    one source file.
     """
-    while node.type == "parenthesized_expression":
-        children = node.named_children
-        if len(children) != 1:
-            return "invalid"
-        node = children[0]
+    # Work-stack entries are ("eval", node, negated) to evaluate a subtree,
+    # or ("combine", require_all) to pop two just-evaluated results off
+    # `results` and push their combination back on. Pushing combine before
+    # its two operands (right, then left, so left is evaluated first and
+    # ends up deeper in `results`) reproduces the same left-then-right,
+    # combine-after-both order the direct-recursion version used.
+    work: list = [("eval", node, negated)]
+    results: list[str] = []
 
-    argument = _negated_argument(node)
-    if argument is not None:
-        return _evaluate_condition(argument, wraps_call, not negated, source, leaf_fn)
+    while work:
+        frame = work.pop()
+        if frame[0] == "combine":
+            require_all = frame[1]
+            right_result = results.pop()
+            left_result = results.pop()
+            results.append(
+                _worse_result(left_result, right_result)
+                if require_all
+                else _better_result(left_result, right_result)
+            )
+            continue
 
-    operator = _operator_token(node)
+        _, current, current_negated = frame
+        while current.type == "parenthesized_expression":
+            children = current.named_children
+            if len(children) != 1:
+                results.append("invalid")
+                current = None
+                break
+            current = children[0]
+        if current is None:
+            continue
 
-    if operator in _AND_OPERATORS or operator in _OR_OPERATORS:
-        left, right = _left_right(node)
-        if left is None or right is None:
-            return "invalid"
-        is_and = operator in _AND_OPERATORS
-        effective_is_and = is_and if not negated else not is_and
-        require_all = (wraps_call and not effective_is_and) or (not wraps_call and effective_is_and)
-        left_result = _evaluate_condition(left, wraps_call, negated, source, leaf_fn)
-        right_result = _evaluate_condition(right, wraps_call, negated, source, leaf_fn)
-        return (
-            _worse_result(left_result, right_result)
-            if require_all
-            else _better_result(left_result, right_result)
-        )
+        argument = _negated_argument(current)
+        while argument is not None:
+            current_negated = not current_negated
+            current = argument
+            while current.type == "parenthesized_expression":
+                children = current.named_children
+                if len(children) != 1:
+                    results.append("invalid")
+                    current = None
+                    break
+                current = children[0]
+            if current is None:
+                break
+            argument = _negated_argument(current)
+        if current is None:
+            continue
 
-    if operator in _COMPARISON_OPERATORS and node.type in _BINARY_KINDS:
-        left, right = _left_right(node)
-        if left is None or right is None:
-            return "invalid"
-        best = "invalid"
-        if left.type == "identifier":
-            effective_op = _NEGATED_OPERATOR[operator] if negated else operator
-            best = _better_result(best, leaf_fn(_text(left, source), right, effective_op, wraps_call))
-        if right.type == "identifier":
-            flipped = _FLIPPED_OPERATOR[operator]
-            effective_op = _NEGATED_OPERATOR[flipped] if negated else flipped
-            best = _better_result(best, leaf_fn(_text(right, source), left, effective_op, wraps_call))
-        return best
+        operator = _operator_token(current)
 
-    return "invalid"
+        if operator in _AND_OPERATORS or operator in _OR_OPERATORS:
+            left, right = _left_right(current)
+            if left is None or right is None:
+                results.append("invalid")
+                continue
+            is_and = operator in _AND_OPERATORS
+            effective_is_and = is_and if not current_negated else not is_and
+            require_all = (wraps_call and not effective_is_and) or (
+                not wraps_call and effective_is_and
+            )
+            work.append(("combine", require_all))
+            work.append(("eval", right, current_negated))
+            work.append(("eval", left, current_negated))
+            continue
+
+        if _is_chained_comparison(current):
+            results.append("invalid")
+            continue
+
+        if operator in _COMPARISON_OPERATORS and current.type in _BINARY_KINDS:
+            left, right = _left_right(current)
+            if left is None or right is None:
+                results.append("invalid")
+                continue
+            best = "invalid"
+            if left.type == "identifier":
+                effective_op = _NEGATED_OPERATOR[operator] if current_negated else operator
+                best = _better_result(
+                    best, leaf_fn(_text(left, source), right, effective_op, wraps_call)
+                )
+            if right.type == "identifier":
+                flipped = _FLIPPED_OPERATOR[operator]
+                effective_op = _NEGATED_OPERATOR[flipped] if current_negated else flipped
+                best = _better_result(
+                    best, leaf_fn(_text(right, source), left, effective_op, wraps_call)
+                )
+            results.append(best)
+            continue
+
+        results.append("invalid")
+
+    return results.pop()
+
+
+def _call_argument_at_own_position(function_node, call_node, variable: str, source: bytes):
+    """The argument node bound to `variable`'s own parameter position on
+    `call_node`, or None if `variable` isn't a parameter of
+    `function_node`, or the call doesn't pass that many arguments (in
+    which case `variable`'s own default - unchanged from this
+    invocation's starting point - applies to the next one)."""
+    params = _ordered_parameter_names(function_node, source)
+    if variable not in params:
+        return None
+    position = params.index(variable)
+    args_node = call_node.child_by_field_name("arguments")
+    args = args_node.named_children if args_node is not None else []
+    if position >= len(args):
+        return None
+    return args[position]
+
+
+def _call_preserves_param(function_node, call_node, variable: str, source: bytes) -> bool:
+    """True if the recursive call passes `variable` straight through
+    unchanged (or doesn't pass it at all, so its own default reapplies) -
+    the two shapes that keep a parameterized bound fixed call over call.
+    A numeric default alone doesn't confirm a bound stays put: `def
+    f(n=0, limit=10)` with `if n >= limit: return` then `f(n + 1, limit +
+    1)` moves the bound right along with the counter, so the gap between
+    them never closes despite `limit` having a statically known starting
+    value."""
+    arg = _call_argument_at_own_position(function_node, call_node, variable, source)
+    if arg is None:
+        return True
+    return arg.type == "identifier" and _text(arg, source) == variable
+
+
+def _call_resets_local_progress(function_node, call_node, variable: str, source: bytes) -> bool:
+    """True if the recursive call passes something other than `variable`
+    itself at `variable`'s own parameter position - meaning a local
+    mutation to `variable` earlier in the function body
+    (`has_increment_before`'s evidence) doesn't actually carry forward
+    into the next invocation, because that invocation starts from
+    whatever this call passes instead. `if n >= 10: return` / `n += 1` /
+    `return f(0)` locally increments `n` but then always restarts the
+    next call from a literal `0`, so the increment never accumulates and
+    the recursion is genuinely unbounded."""
+    arg = _call_argument_at_own_position(function_node, call_node, variable, source)
+    if arg is None:
+        return False
+    return not (arg.type == "identifier" and _text(arg, source) == variable)
 
 
 def evaluate_guard(
@@ -778,7 +945,10 @@ def evaluate_guard(
         if expected_deltas is None:
             return "invalid"
         incremented = any(
-            has_increment_before(function_node, ident, call_node, source, delta)
+            (
+                has_increment_before(function_node, ident, call_node, source, delta)
+                and not _call_resets_local_progress(function_node, call_node, ident, source)
+            )
             or call_argument_increments(function_node, call_node, ident, source, delta)
             for delta in expected_deltas
         )
@@ -787,14 +957,20 @@ def evaluate_guard(
         other_name = other_operand.text.decode() if other_operand.text else ""
         bound_confirmed = (
             other_operand.type in _NUMBER_KINDS
-            or param_defaults.get(other_name) is True
+            or (
+                param_defaults.get(other_name) is True
+                and _call_preserves_param(function_node, call_node, other_name, source)
+            )
             or other_name in module_constants
         )
         if not bound_confirmed:
             return "found"
         if operator in _EQUALITY_OPERATORS and not any(
-            has_increment_before(
-                function_node, ident, call_node, source, delta, require_unit_step=True
+            (
+                has_increment_before(
+                    function_node, ident, call_node, source, delta, require_unit_step=True
+                )
+                and not _call_resets_local_progress(function_node, call_node, ident, source)
             )
             or call_argument_increments(
                 function_node, call_node, ident, source, delta, require_unit_step=True
@@ -1066,23 +1242,36 @@ def _emptiness_condition_for_param(node, param: str, source: bytes) -> bool:
     and flag` does nothing when `flag` is false even though `items` is
     empty, and recursion on the now-empty `items` continues unbounded. A
     substring match anywhere in the condition's text would wrongly treat
-    that `and` the same as a bare `len(items) == 0`."""
-    while node.type == "parenthesized_expression":
-        children = node.named_children
-        if len(children) != 1:
-            return False
-        node = children[0]
-    operator = _operator_token(node)
-    if operator in _OR_OPERATORS:
-        left, right = _left_right(node)
-        if left is None or right is None:
-            return False
-        return _emptiness_condition_for_param(
-            left, param, source
-        ) or _emptiness_condition_for_param(right, param, source)
-    text = _text(node, source).strip()
+    that `and` the same as a bare `len(items) == 0`.
+
+    Walks the `or` chain with an explicit stack rather than direct
+    recursion - a condition built from thousands of chained `or`s nests
+    deep enough to exceed Python's own call-stack recursion limit, the
+    same crash `_evaluate_condition` had to be made iterative to avoid."""
     pattern = _EMPTY_CHECK_RE.pattern.format(p=re.escape(param))
-    return re.fullmatch(pattern, text, re.IGNORECASE) is not None
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        while current.type == "parenthesized_expression":
+            children = current.named_children
+            if len(children) != 1:
+                current = None
+                break
+            current = children[0]
+        if current is None:
+            continue
+        operator = _operator_token(current)
+        if operator in _OR_OPERATORS:
+            left, right = _left_right(current)
+            if left is None or right is None:
+                continue
+            stack.append(left)
+            stack.append(right)
+            continue
+        text = _text(current, source).strip()
+        if re.fullmatch(pattern, text, re.IGNORECASE) is not None:
+            return True
+    return False
 
 
 _SLICE_METHOD_NAMES = {"slice", "substring", "substr"}

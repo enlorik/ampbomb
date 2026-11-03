@@ -496,3 +496,85 @@ def test_equality_bound_with_a_step_that_overshoots_it_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "equality_bound_unreachable_step.py")
     assert len(findings) == 1
     assert findings[0].confidence == "low"
+
+
+def test_bound_parameter_moving_with_the_counter_is_flagged():
+    # `def f(n=0, limit=10)` with `if n >= limit: return` then
+    # `f(n + 1, limit + 1)` - `limit` has a numeric default, but the
+    # recursive call increments it right along with `n`, so the gap
+    # between them never closes. A numeric default alone doesn't prove the
+    # bound stays fixed call over call.
+    findings = _run(_TESTDATA / "vulnerable" / "moving_bound_parameter.py")
+    assert len(findings) == 1
+
+
+def test_local_increment_reset_by_the_next_call_is_flagged():
+    # `if n >= 10: return` / `n += 1` / `return f(0)` - `n` is incremented
+    # locally, but the next call always restarts from a literal `0`, so
+    # the increment never accumulates and the recursion is unbounded.
+    findings = _run(_TESTDATA / "vulnerable" / "local_increment_reset_by_call.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_chained_comparison_guard_is_flagged():
+    # `if n >= 10 >= 20: return` is a chained comparison - tree-sitter
+    # represents it as one comparison_operator with two operators, not two
+    # nested binary nodes. Pairing only the first and last operand would
+    # misread this as `n >= 20` and wrongly confirm termination even
+    # though `10 >= 20` is false and the guard never fires.
+    findings = _run(_TESTDATA / "vulnerable" / "chained_comparison_guard.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_annotated_parameters_are_still_recognized_as_bounded():
+    # `def f(n: int, limit: int = 10)` - tree-sitter-python represents
+    # annotated parameters as `typed_parameter`/`typed_default_parameter`,
+    # not the plain `identifier`/`default_parameter` shapes the parameter
+    # extraction originally looked for. Missing them entirely emptied the
+    # parameter list, which made a perfectly bounded function read as
+    # having no confirmable bound at all.
+    findings = _run(_TESTDATA / "safe" / "annotated_parameters_bounded.py")
+    assert findings == []
+
+
+def test_js_arrow_function_recursion_is_flagged():
+    # `const walk = (node) => walk(node.child)` - an arrow function has no
+    # "name" field of its own, so it never entered the call graph at all
+    # and its unguarded recursion produced no finding.
+    findings = _run(_TESTDATA / "vulnerable" / "arrow_function_unbounded.js")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_js_function_expression_recursion_is_flagged():
+    # `const walk = function (node) { return walk(node.child); }` - same
+    # gap as the arrow-function case, for the other common nameless
+    # function-literal shape.
+    findings = _run(_TESTDATA / "vulnerable" / "function_expression_unbounded.js")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_js_arrow_function_with_depth_guard_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "arrow_function_bounded.js")
+    assert findings == []
+
+
+def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
+    # A guard condition built from ~1,100 chained `or`s nests the boolean
+    # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were
+    # already made iterative for exactly this shape of input; evaluating
+    # the guard's own condition tree has to be too, or one source file
+    # like this aborts the scan for every other file in the batch.
+    depth = 1100
+    condition = " or ".join(f"flag{i}" for i in range(depth))
+    source = f"def f(n=0):\n    if {condition}:\n        return\n    return f(n + 1)\n"
+    source_path = tmp_path / "deeply_nested_condition.py"
+    source_path.write_text(source)
+
+    findings = RecursiveDepthCheck().run(source_path)
+
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
