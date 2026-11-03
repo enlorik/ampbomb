@@ -30,6 +30,18 @@ def test_deeply_nested_groups_do_not_crash_the_scan():
     assert result.vulnerable is False
 
 
+def test_oversized_repetition_count_does_not_crash_the_scan():
+    # {4294967296} is syntactically valid but too large for re to represent
+    # internally - that's a real pattern a scan can legitimately hit, not a
+    # syntax error, and re.compile raises OverflowError (not re.error) for
+    # it, which must not escape check_pattern and abort the whole scan.
+    pattern = r"^(?P<x>a+){4294967296}$"
+
+    result = timing.check_pattern(pattern, timeout=1.0)
+
+    assert result.vulnerable is False
+
+
 def test_known_vulnerable_pattern_times_out_and_is_flagged():
     result = timing.check_pattern(r"(a+)+$", timeout=1.0, n=30)
 

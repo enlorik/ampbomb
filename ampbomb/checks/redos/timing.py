@@ -92,10 +92,12 @@ def check_pattern(
     re_flags = _flags_to_int(flags)
     try:
         re.compile(pattern, re_flags)
-    except (re.error, RecursionError):
+    except (re.error, RecursionError, OverflowError):
         # A pattern with hundreds of nested groups can blow CPython's own
-        # compile-time recursion limit - that's a real pattern a scan can
-        # hit, not a syntax error, but it should leave the pattern
+        # compile-time recursion limit, and a repetition count like
+        # {4294967296} is syntactically valid but too large for re to
+        # represent (OverflowError) - neither is a syntax error, but both
+        # are real patterns a scan can hit, so leave the pattern
         # unconfirmed rather than aborting the whole scan.
         return TimingResult(vulnerable=False, attack_string=None)
 
