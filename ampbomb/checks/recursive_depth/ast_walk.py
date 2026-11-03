@@ -14,8 +14,9 @@ _TS_LANGUAGE = tree_sitter.Language(tstypescript.language_typescript())
 _FUNCTION_KINDS = {"function_definition", "function_declaration", "method_definition"}
 _CLASS_KINDS = {"class_definition", "class_declaration"}
 _CALL_KINDS = {"call", "call_expression"}
-_COMPARISON_OPERATORS = {"<", ">", "<=", ">=", "==", "!="}
+_COMPARISON_OPERATORS = {"<", ">", "<=", ">=", "==", "!=", "===", "!=="}
 _INCREMENT_OPERATORS = {"+=", "-="}
+_UPDATE_OPERATORS = {"++", "--"}
 _ARITHMETIC_OPERATORS = {"+", "-"}
 _AND_OPERATORS = {"and", "&&"}
 _OR_OPERATORS = {"or", "||"}
@@ -451,8 +452,26 @@ def _is_early_exit(node, source: bytes) -> bool:
     return False
 
 
-_FLIPPED_OPERATOR = {"<": ">", ">": "<", "<=": ">=", ">=": "<=", "==": "==", "!=": "!="}
-_NEGATED_OPERATOR = {"<": ">=", ">": "<=", "<=": ">", ">=": "<", "==": "!=", "!=": "=="}
+_FLIPPED_OPERATOR = {
+    "<": ">",
+    ">": "<",
+    "<=": ">=",
+    ">=": "<=",
+    "==": "==",
+    "!=": "!=",
+    "===": "===",
+    "!==": "!==",
+}
+_NEGATED_OPERATOR = {
+    "<": ">=",
+    ">": "<=",
+    "<=": ">",
+    ">=": "<",
+    "==": "!=",
+    "!=": "==",
+    "===": "!==",
+    "!==": "===",
+}
 
 
 def required_delta_for_termination(operator: str, wraps_call: bool) -> tuple[str, ...] | None:
@@ -468,12 +487,12 @@ def required_delta_for_termination(operator: str, wraps_call: bool) -> tuple[str
     bound needs ident falling to eventually cross below it; ident > bound
     needs ident rising to eventually cross above it - the opposite sense.
 
-    `==`/`!=` guards an exact-equality base case ("count up or down to a
-    bound"): depending on which side of the bound the starting value is on,
-    either direction can be the one that eventually lands on it exactly, so
-    both are accepted.
+    `==`/`!=`/`===`/`!==` guard an exact-equality base case ("count up or
+    down to a bound"): depending on which side of the bound the starting
+    value is on, either direction can be the one that eventually lands on
+    it exactly, so both are accepted.
     """
-    if operator in ("==", "!="):
+    if operator in ("==", "!=", "===", "!=="):
         return ("+", "-")
     if operator not in ("<", "<=", ">", ">="):
         return None
@@ -717,7 +736,12 @@ def evaluate_guard(
 
 
 _ALL_OPERATORS = (
-    _COMPARISON_OPERATORS | _INCREMENT_OPERATORS | _ARITHMETIC_OPERATORS | _AND_OPERATORS | _OR_OPERATORS
+    _COMPARISON_OPERATORS
+    | _INCREMENT_OPERATORS
+    | _ARITHMETIC_OPERATORS
+    | _AND_OPERATORS
+    | _OR_OPERATORS
+    | _UPDATE_OPERATORS
 )
 
 
@@ -743,6 +767,7 @@ def _left_right(node):
 
 
 _AUGASSIGN_DELTA = {"+=": "+", "-=": "-"}
+_UPDATE_EXPRESSION_DELTA = {"++": "+", "--": "-"}
 
 
 def has_increment_before(
@@ -758,7 +783,16 @@ def has_increment_before(
     for node in _walk_own_scope(body):
         if node.start_byte >= before_byte:
             continue
-        if node.type in _AUGASSIGN_KINDS:
+        if node.type == "update_expression":
+            argument = node.child_by_field_name("argument")
+            op = _operator_token(node)
+            if (
+                argument is not None
+                and _text(argument, source) == variable
+                and _UPDATE_EXPRESSION_DELTA.get(op) == expected_delta
+            ):
+                return True
+        elif node.type in _AUGASSIGN_KINDS:
             left = node.child_by_field_name("left")
             op = _operator_token(node)
             if (

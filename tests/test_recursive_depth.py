@@ -337,6 +337,25 @@ def test_nested_helpers_with_same_name_in_different_functions_do_not_collide():
     assert findings[0].line == 3
 
 
+def test_js_strict_equality_guard_is_not_flagged():
+    # `n === maxN` is the ordinary way to write an exact-equality bound in
+    # JS/TS (it's what eqeqeq-style linting requires); the operator set
+    # only knew about `==`/`!=` and treated `===` as unrecognized, which
+    # made this read as having no guard at all.
+    findings = _run(_TESTDATA / "safe" / "strict_equality_bounded.js")
+    assert findings == []
+
+
+def test_js_increment_operator_guard_is_not_flagged():
+    # `n++` is the single most common way to advance a counter in JS/TS -
+    # more common than `n += 1` or `n = n + 1` - but the increment scan
+    # only recognized those two forms and never looked at
+    # `update_expression` (the node type for `n++`/`++n`/`n--`/`--n`),
+    # so this read as having no increment at all.
+    findings = _run(_TESTDATA / "safe" / "increment_operator_bounded.js")
+    assert findings == []
+
+
 def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
     # Every function calls every other function once - an ordinary shape for
     # a dispatch table or visitor, and the thing that used to make cycle
