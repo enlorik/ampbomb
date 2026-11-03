@@ -13,6 +13,17 @@ pytestmark = pytest.mark.skipif(
 TESTDATA_ROOT = Path(__file__).resolve().parents[1] / "testdata" / "redos"
 
 
+def test_vendor_bin_lives_inside_the_ampbomb_package():
+    # The vendored detector has to ship inside the installed ampbomb package
+    # (not the repo checkout root) so it's still there after a non-editable
+    # pip install, which only packages the ampbomb* tree.
+    import ampbomb
+
+    package_root = Path(ampbomb.__file__).resolve().parent
+    assert automata._VENDOR_BIN.is_relative_to(package_root)
+    assert automata._VENDOR_BIN.exists()
+
+
 def test_known_vulnerable_pattern_is_flagged_with_attack_string():
     result = automata.check_pattern(r"(a+)+$")
 

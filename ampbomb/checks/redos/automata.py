@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _VENDOR_BIN = (
-    Path(__file__).resolve().parents[3]
+    Path(__file__).resolve().parents[2]
     / "vendor"
     / "node"
     / "node_modules"
