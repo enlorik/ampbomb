@@ -65,12 +65,19 @@ def _analyze_python(file_path: Path) -> list[Finding]:
         scope = _enclosing_scope(tree, node)
 
         library = None
-        if uses_brotli and node.func.attr in _BROTLI_METHODS:
-            if receiver_name in _decompressor_names(scope, _BROTLI_CTOR_NAMES):
-                library = "brotli"
-        if library is None and uses_zstd and node.func.attr == _ZSTD_METHOD:
-            if receiver_name in _decompressor_names(scope, _ZSTD_CTOR_NAMES):
-                library = "zstandard"
+        if (
+            uses_brotli
+            and node.func.attr in _BROTLI_METHODS
+            and receiver_name in _decompressor_names(scope, _BROTLI_CTOR_NAMES)
+        ):
+            library = "brotli"
+        if (
+            library is None
+            and uses_zstd
+            and node.func.attr == _ZSTD_METHOD
+            and receiver_name in _decompressor_names(scope, _ZSTD_CTOR_NAMES)
+        ):
+            library = "zstandard"
         if library is None:
             continue
 
