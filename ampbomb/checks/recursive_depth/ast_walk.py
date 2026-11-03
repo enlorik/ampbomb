@@ -44,8 +44,7 @@ _EXIT_STATEMENT_KINDS = {"return_statement", "raise_statement", "throw_statement
 _BLOCK_KINDS = {"block", "statement_block"}
 
 _EMPTY_CHECK_RE = re.compile(
-    r"(?i)(^not\s+{p}$)|(len\(\s*{p}\s*\)\s*==\s*0)|"
-    r"({p}\.length\s*===?\s*0)|({p}\s*==\s*(\[\]|\"\"|''))"
+    r"(?i)(^not\s+{p}$)|(len\(\s*{p}\s*\)\s*==\s*0)|({p}\.length\s*===?\s*0)"
 )
 # Deliberately excludes `== None`/`== null`: this check is only ever
 # combined with `call_shrinks_param`'s slice/subscript shrink (`items[1:]`),
@@ -59,12 +58,21 @@ _EMPTY_CHECK_RE = re.compile(
 # empty, so `if (!items) return;` never fires on `[]` and doesn't guard a
 # `.slice()`-shrinking recursion at all.
 
+_PYTHON_EMPTY_LITERAL_RE = re.compile(r"(?i)^{p}\s*==\s*(\[\]|\"\"|'')$")
+# `{p} == []`/`{p} == ""`/`{p} == ''` is a real emptiness check only in
+# Python, where `==` compares collection *contents*. The identical text is
+# valid JS/TS too, but `==`/`===` there compares array/object *identity* -
+# `[] == []` is false even when both sides are genuinely empty - so this
+# pattern is gated on the node actually being Python's own
+# `comparison_operator` type, never JS/TS's `binary_expression`.
+
 @dataclass
 class FunctionInfo:
     name: str
     class_name: str | None
     class_node: object | None
     enclosing_function: object | None
+    alias_name: str | None = None
 
 
 @dataclass
@@ -236,15 +244,29 @@ def find_function_defs(root) -> dict[object, FunctionInfo]:
         if node.type not in _FUNCTION_KINDS:
             continue
         name_node = node.child_by_field_name("name")
-        name = _text_of_identifier(name_node) if name_node is not None else _declared_name(node)
+        own_name = _text_of_identifier(name_node) if name_node is not None else None
+        declared_name = _declared_name(node)
+        # A named function expression assigned to a differently-named
+        # variable (`const outer = function inner() { return outer(); };`)
+        # is callable by BOTH names: `inner` only from within its own
+        # body (JS's self-reference feature for an otherwise-anonymous
+        # expression), `outer` from anywhere the variable binding is
+        # visible, including its own body. The variable binding is the
+        # one real callers actually use, so it's the primary `name`; the
+        # expression's own internal name - when it differs - is recorded
+        # as an `alias_name` so a self-call written using it still
+        # resolves instead of silently finding no callee at all.
+        name = declared_name or own_name
         if name is None:
             continue
+        alias_name = own_name if (declared_name and own_name and declared_name != own_name) else None
         class_node = _enclosing_class_node(node)
         functions[node] = FunctionInfo(
             name=name,
             class_name=_enclosing_class_name(class_node),
             class_node=class_node,
             enclosing_function=_enclosing_function(node),
+            alias_name=alias_name,
         )
     return functions
 
@@ -269,7 +291,15 @@ def _build_lookup_indices(functions: dict[object, FunctionInfo]):
     methods_by_class: dict[object, dict[str, object]] = {}
     for node, info in functions.items():
         if info.class_node is None:
-            locals_by_scope.setdefault(info.enclosing_function, {})[info.name] = node
+            bucket = locals_by_scope.setdefault(info.enclosing_function, {})
+            bucket[info.name] = node
+            if info.alias_name is not None:
+                # A named function expression's own internal name - only
+                # relevant when a self-call inside its body uses it
+                # instead of the outer variable binding - must not
+                # overwrite some unrelated, genuinely different function
+                # that already legitimately owns that name in this scope.
+                bucket.setdefault(info.alias_name, node)
         else:
             methods_by_class.setdefault(info.class_node, {})[info.name] = node
     return locals_by_scope, methods_by_class
@@ -1459,6 +1489,7 @@ def _emptiness_condition_for_param(node, param: str, source: bytes) -> bool:
     deep enough to exceed Python's own call-stack recursion limit, the
     same crash `_evaluate_condition` had to be made iterative to avoid."""
     pattern = _EMPTY_CHECK_RE.pattern.format(p=re.escape(param))
+    python_literal_pattern = _PYTHON_EMPTY_LITERAL_RE.pattern.format(p=re.escape(param))
     stack = [node]
     while stack:
         current = stack.pop()
@@ -1480,6 +1511,10 @@ def _emptiness_condition_for_param(node, param: str, source: bytes) -> bool:
             continue
         text = _text(current, source).strip()
         if re.fullmatch(pattern, text, re.IGNORECASE) is not None:
+            return True
+        if current.type == "comparison_operator" and re.fullmatch(
+            python_literal_pattern, text, re.IGNORECASE
+        ):
             return True
     return False
 

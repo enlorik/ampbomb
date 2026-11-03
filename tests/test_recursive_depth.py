@@ -708,6 +708,38 @@ def test_js_truthy_check_guarding_a_slice_shrink_is_flagged():
     assert findings[0].confidence == "high"
 
 
+def test_js_array_identity_equality_guard_is_flagged():
+    # `if (items == []) return;` then `return f(items.slice(1));` - in
+    # JavaScript, `==`/`===` on arrays compares identity, not contents, so
+    # `items == []` is never true no matter how empty `items` actually is
+    # - it only ever reads as true for Python, where `==` really does
+    # compare list contents.
+    findings = _run(_TESTDATA / "vulnerable" / "js_array_identity_equality_guard.js")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_python_list_literal_equality_is_still_a_valid_base_case():
+    # `if items == []: return` is a genuine emptiness check in Python
+    # specifically, since `==` there compares list contents - the
+    # JS/TS-specific exclusion above must not also exclude the one
+    # language where this pattern is actually correct.
+    findings = _run(_TESTDATA / "safe" / "python_list_literal_equality_bounded.py")
+    assert findings == []
+
+
+def test_named_function_expression_outer_binding_call_is_flagged():
+    # `const outer = function inner() { return outer(); };` - the
+    # function's own internal name is `inner` (only usable for
+    # self-reference from within its own body), but the call inside the
+    # body uses `outer`, the variable it's actually assigned to. Only
+    # registering the expression's own internal name leaves `outer`
+    # unresolved and the unbounded recursion unflagged.
+    findings = _run(_TESTDATA / "vulnerable" / "named_function_expression_outer_binding_call.js")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
     # A guard condition built from ~1,100 chained `or`s nests the boolean
     # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were
