@@ -4,12 +4,14 @@ MAX_ALIASES = 50
 
 
 class BoundedAliasLoader(yaml.SafeLoader):
-    # compose_node runs before construction and sees every AliasEvent, so
-    # it's the only place a real running alias count can be produced -
-    # nothing in PyYAML ever populates node._anchor_depth on its own.
+    # construct_yaml_map only runs for mapping nodes, so a sequence-only
+    # or scalar-only alias bomb would never reach it - the real limit has
+    # to be enforced here in compose_node, which runs for every node type.
     def compose_node(self, parent, index):
         if self.check_event(yaml.events.AliasEvent):
             self._anchor_depth = getattr(self, "_anchor_depth", 0) + 1
+            if self._anchor_depth > MAX_ALIASES:
+                raise ValueError("alias expansion depth exceeded")
         node = super().compose_node(parent, index)
         node._anchor_depth = getattr(self, "_anchor_depth", 0)
         return node

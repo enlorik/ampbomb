@@ -364,46 +364,78 @@ def _js_yaml_bindings(source: str) -> tuple[set[str], set[str]]:
 
 
 def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
-    imported_yaml_names = _imported_yaml_names(tree)
-    yaml_module_aliases = _yaml_module_aliases(tree)
+    """Resolve each bare/attribute call against the binding actually visible
+    at that point in the scope chain, so a function parameter or local
+    variable that shadows an imported yaml name (or a different function's
+    own `from yaml import ...`) isn't mistaken for the real import."""
     results = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if isinstance(func, ast.Attribute) and func.attr in _YAML_CALL_NAMES:
-            if isinstance(func.value, ast.Name) and func.value.id in yaml_module_aliases:
+
+    def visit(node: ast.AST, bindings: dict[str, str]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            scope_bindings = dict(bindings)
+            scope_bindings.update(_own_scope_yaml_bindings(node))
+            for child in ast.iter_child_nodes(node):
+                visit(child, scope_bindings)
+            return
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr in _YAML_CALL_NAMES:
+                if isinstance(func.value, ast.Name) and bindings.get(func.value.id) == "yaml_module":
+                    results.append(node)
+            elif isinstance(func, ast.Name) and bindings.get(func.id) == "yaml_call":
                 results.append(node)
-        elif isinstance(func, ast.Name) and func.id in imported_yaml_names:
-            results.append(node)
+        for child in ast.iter_child_nodes(node):
+            visit(child, bindings)
+
+    visit(tree, _own_scope_yaml_bindings(tree))
     return results
 
 
-def _yaml_module_aliases(tree: ast.AST) -> set[str]:
-    """Local names bound to the `yaml` module itself, so `import yaml as y`
-    followed by `y.safe_load(...)` is still recognized."""
-    aliases = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Import):
-            continue
-        for alias in node.names:
-            if alias.name == "yaml":
-                aliases.add(alias.asname or alias.name)
-    return aliases
+def _own_scope_yaml_bindings(scope_node: ast.AST) -> dict[str, str]:
+    """Names bound directly within this scope's own statements (function
+    parameters, assignment targets, imports) - never descending into a
+    nested function/class, which gets its own independent scope. Maps each
+    name to "yaml_module" (`import yaml as X`), "yaml_call" (`from yaml
+    import safe_load as X`), or "other" (anything else that rebinds the
+    name, shadowing whatever the enclosing scope bound it to)."""
+    bindings: dict[str, str] = {}
 
+    def shadow(name: str) -> None:
+        bindings[name] = "other"
 
-def _imported_yaml_names(tree: ast.AST) -> set[str]:
-    """Local names bound to yaml.<load-like> via `from yaml import ...`, so a
-    bare call like `safe_load(...)` isn't confused with an unrelated same-named
-    helper (e.g. a local `load()` wrapping pickle.load)."""
-    names = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ImportFrom) or node.module != "yaml":
-            continue
-        for alias in node.names:
-            if alias.name in _YAML_CALL_NAMES:
-                names.add(alias.asname or alias.name)
-    return names
+    def walk(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                continue
+            if isinstance(child, ast.ImportFrom) and child.module == "yaml":
+                for alias in child.names:
+                    if alias.name in _YAML_CALL_NAMES:
+                        bindings[alias.asname or alias.name] = "yaml_call"
+            elif isinstance(child, ast.Import):
+                for alias in child.names:
+                    if alias.name == "yaml":
+                        bindings[alias.asname or alias.name] = "yaml_module"
+            elif isinstance(child, ast.Assign):
+                for target in child.targets:
+                    if isinstance(target, ast.Name):
+                        shadow(target.id)
+            elif isinstance(child, (ast.AnnAssign, ast.For, ast.AsyncFor)) and isinstance(
+                child.target, ast.Name
+            ):
+                shadow(child.target.id)
+            walk(child)
+
+    if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        args = scope_node.args
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            shadow(arg.arg)
+        if args.vararg:
+            shadow(args.vararg.arg)
+        if args.kwarg:
+            shadow(args.kwarg.arg)
+
+    walk(scope_node)
+    return bindings
 
 
 def _guarded_loader_class_names(tree: ast.AST) -> set[str]:

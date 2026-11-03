@@ -27,6 +27,12 @@ def _aliased_yaml(alias_count: int) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _sequence_only_aliased_yaml(alias_count: int) -> str:
+    lines = ["- &a value"]
+    lines += ["- *a"] * alias_count
+    return "\n".join(lines) + "\n"
+
+
 def test_plain_safe_load_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "plain_safe_load.py")
     assert len(findings) == 1
@@ -106,6 +112,23 @@ def test_guarded_load_all_fixture_actually_enforces_its_alias_limit():
     module.load_documents(_aliased_yaml(20))
     with pytest.raises(ValueError):
         module.load_documents(_aliased_yaml(80))
+
+
+def test_guarded_loader_fixture_enforces_limit_on_sequence_only_documents():
+    # construct_yaml_map never runs for a document with no mapping nodes at
+    # all - the limit has to be enforced in compose_node itself to catch
+    # this, not merely tagged there for a mapping-node check to read later.
+    module = _load_fixture_module("guarded_loader")
+    module.load_config(_sequence_only_aliased_yaml(50))
+    with pytest.raises(ValueError):
+        module.load_config(_sequence_only_aliased_yaml(150))
+
+
+def test_guarded_load_all_fixture_enforces_limit_on_sequence_only_documents():
+    module = _load_fixture_module("guarded_load_all")
+    module.load_documents(_sequence_only_aliased_yaml(20))
+    with pytest.raises(ValueError):
+        module.load_documents(_sequence_only_aliased_yaml(80))
 
 
 def test_file_with_no_yaml_calls_is_not_flagged():
@@ -235,3 +258,20 @@ def test_js_namespace_suffix_collision_is_not_flagged():
 def test_js_yaml_call_text_inside_regex_literal_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "js_yaml_call_text_inside_regex.js")
     assert findings == []
+
+
+def test_parameter_shadowing_import_is_not_flagged():
+    # A function parameter named `safe_load` shadows the module-level yaml
+    # import within that function's own scope - it's never the real yaml
+    # function here.
+    findings = _run(_TESTDATA / "safe" / "parameter_shadows_import.py")
+    assert findings == []
+
+
+def test_local_import_does_not_leak_into_an_unrelated_sibling_function():
+    # The local `from yaml import safe_load as parse` inside the first
+    # function is a real unguarded call and must be flagged - but it must
+    # not also leak into the second, unrelated function's own "parse"
+    # parameter.
+    findings = _run(_TESTDATA / "vulnerable" / "local_import_does_not_leak_to_other_function.py")
+    assert len(findings) == 1
