@@ -156,3 +156,15 @@ def test_js_yaml_call_inside_template_interpolation_is_flagged():
 def test_js_yaml_mention_in_template_literal_text_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "js_yaml_mention_in_template_text.js")
     assert findings == []
+
+
+def test_js_yaml_require_destructure_colon_rename_is_flagged():
+    # CommonJS destructuring renames with `:` (`{ load: parseYaml }`), not
+    # the ES-module `as` keyword.
+    findings = _run(_TESTDATA / "vulnerable" / "js_yaml_require_destructure_renamed.js")
+    assert len(findings) == 1
+
+
+def test_js_yaml_require_destructure_plain_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "js_yaml_require_destructure_plain.js")
+    assert len(findings) == 1

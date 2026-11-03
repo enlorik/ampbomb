@@ -242,17 +242,28 @@ def _js_yaml_bindings(source: str) -> tuple[set[str], set[str]]:
     for match in _JS_IMPORT_NAMESPACE_RE.finditer(source):
         module_aliases.add(match.group(1))
 
-    for regex in (_JS_REQUIRE_DESTRUCTURE_RE, _JS_IMPORT_NAMED_RE):
-        for match in regex.finditer(source):
-            for item in match.group(1).split(","):
-                item = item.strip()
-                if not item:
-                    continue
-                parts = item.split(" as ")
-                exported_name = parts[0].strip()
-                local_name = parts[-1].strip()
-                if exported_name == "load":
-                    bare_load_names.add(local_name)
+    for match in _JS_REQUIRE_DESTRUCTURE_RE.finditer(source):
+        for item in match.group(1).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            # CommonJS destructuring renames with `:` (`{ load: parseYaml }`),
+            # not the ES-module `as` keyword.
+            exported_name, _, local_name = item.partition(":")
+            local_name = local_name.strip() or exported_name.strip()
+            if exported_name.strip() == "load":
+                bare_load_names.add(local_name)
+
+    for match in _JS_IMPORT_NAMED_RE.finditer(source):
+        for item in match.group(1).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            parts = item.split(" as ")
+            exported_name = parts[0].strip()
+            local_name = parts[-1].strip()
+            if exported_name == "load":
+                bare_load_names.add(local_name)
 
     return module_aliases, bare_load_names
 
