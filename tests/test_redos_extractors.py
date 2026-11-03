@@ -117,6 +117,24 @@ def test_unterminated_quote_with_many_backslashes_does_not_backtrack(tmp_path):
     assert result == []
 
 
+def test_unterminated_char_class_with_many_backslashes_does_not_backtrack(tmp_path):
+    # Same ambiguity as above, but inside `_SLASH_LITERAL_CLASS` itself:
+    # `\\.` and its own "any char" branch both accept a backslash, so an
+    # unterminated `[...]` full of backslashes can be partitioned between
+    # the two in exponentially many ways. Affects both the JS and Ruby
+    # literal extractors, since both reuse the same class helper.
+    line = "// const p = /[" + "\\" * 60
+    start = time.monotonic()
+    result = extract_from_line(line, "js")
+    assert time.monotonic() - start < 1.0
+    assert result == []
+
+    start = time.monotonic()
+    result = extract_from_line(line, "ruby")
+    assert time.monotonic() - start < 1.0
+    assert result == []
+
+
 def test_cpp_file_produces_zero_patterns_and_no_crash(tmp_path):
     content = (
         "#include <regex>\n\n"

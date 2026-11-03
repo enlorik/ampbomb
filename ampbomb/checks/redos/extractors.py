@@ -36,7 +36,7 @@ _JS_REGEXP = re.compile(r'new\s+RegExp\s*\(\s*(["\'])((?:\\.|(?!\1)[^\\])+?)\1')
 # run as one unit so a delimiter inside it can't be mistaken for the real
 # terminator; it's excluded from both ordinary-char branches (same reasoning
 # as excluding `\`) so `[` always has exactly one way to be consumed.
-_SLASH_LITERAL_CLASS = r'\[(?:\\.|[^\]\n])*\]'
+_SLASH_LITERAL_CLASS = r'\[(?:\\.|[^\]\n\\])*\]'
 _JS_LITERAL = re.compile(
     r'(?:=|return|[(,\[!&|:])\s*\/'
     rf'((?:\\.|{_SLASH_LITERAL_CLASS}|[^/\n*\s\\\[])(?:\\.|{_SLASH_LITERAL_CLASS}|[^/\n\\\[])*?)'
