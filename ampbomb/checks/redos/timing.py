@@ -36,8 +36,20 @@ class TimingResult:
     shape: str | None = None
 
 
-def _attack_shapes(n: int) -> dict[str, str]:
-    return {
+def _non_ascii_literals(pattern: str) -> list[str]:
+    # A class like \w means different things in different engines (Python's
+    # is Unicode-aware; plenty of others are ASCII-only), so a pattern that
+    # pairs \w with a literal non-ASCII character can only blow up on that
+    # specific character - "a"/"ab" never exercise the ambiguity at all.
+    seen: list[str] = []
+    for char in pattern:
+        if ord(char) > 127 and char not in seen:
+            seen.append(char)
+    return seen
+
+
+def _attack_shapes(pattern: str, n: int) -> dict[str, str]:
+    shapes = {
         # Matches cleanly — cheap for most engines, but still catastrophic
         # for patterns whose ambiguity blows up even on success.
         "repeated_no_match": "a" * n,
@@ -49,6 +61,9 @@ def _attack_shapes(n: int) -> dict[str, str]:
         # character won't exercise.
         "two_char_alternation": "ab" * n,
     }
+    for char in _non_ascii_literals(pattern):
+        shapes[f"non_ascii_literal_{char!r}"] = char * n + "!"
+    return shapes
 
 
 def _times_out(pattern: str, text: str, re_flags: int, timeout: float) -> bool:
@@ -84,7 +99,7 @@ def check_pattern(
         # unconfirmed rather than aborting the whole scan.
         return TimingResult(vulnerable=False, attack_string=None)
 
-    for shape_name, text in _attack_shapes(n).items():
+    for shape_name, text in _attack_shapes(pattern, n).items():
         if _times_out(pattern, text, re_flags, timeout):
             return TimingResult(vulnerable=True, attack_string=text, shape=shape_name)
 

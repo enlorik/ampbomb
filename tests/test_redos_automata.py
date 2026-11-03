@@ -141,6 +141,7 @@ def test_vulnerable_fixtures_are_flagged():
         "validator.js",
         "validator.rb",
         "Validator.java",
+        "unicode_word_class.py",
     }
 
 

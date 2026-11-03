@@ -41,6 +41,19 @@ class RedosCheck(Check):
                 )
             except automata.AutomataUnavailable:
                 result = timing.check_pattern(extracted.pattern, flags=extracted.flags)
+            else:
+                if not result.vulnerable and extracted.language == "python":
+                    # The vendored detector models JS/ECMA regex semantics,
+                    # where classes like \w are ASCII-only - Python's \w is
+                    # Unicode-aware, so a pattern pairing \w with a literal
+                    # non-ASCII character can look safe to the detector
+                    # while still blowing up for real under Python. Cross-
+                    # check a "safe" verdict against the actual engine.
+                    cross_check = timing.check_pattern(
+                        extracted.pattern, flags=extracted.flags
+                    )
+                    if cross_check.vulnerable:
+                        result = cross_check
 
             if not result.vulnerable:
                 continue
