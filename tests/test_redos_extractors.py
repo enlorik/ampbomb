@@ -1,6 +1,7 @@
+import time
 from pathlib import Path
 
-from ampbomb.checks.redos.extractors import extract_from_file
+from ampbomb.checks.redos.extractors import extract_from_file, extract_from_line
 
 
 def _write(tmp_path: Path, name: str, content: str) -> Path:
@@ -79,6 +80,19 @@ def test_js_new_regexp_with_escaped_quote_is_extracted_in_full(tmp_path):
     patterns = {p.pattern for p in extract_from_file(file_path)}
 
     assert r'^(a+)+\"$' in patterns
+
+
+def test_unterminated_quote_with_many_backslashes_does_not_backtrack(tmp_path):
+    # `\\.` and an "any char" branch both accept a backslash, so a run of
+    # backslashes with no closing quote can be partitioned between the two
+    # branches in exponentially many ways before the overall match fails.
+    # The ordinary-char branch must exclude `\` so each backslash has only
+    # one way to be consumed.
+    line = '# re.compile("' + "\\" * 60
+    start = time.monotonic()
+    result = extract_from_line(line, "python")
+    assert time.monotonic() - start < 1.0
+    assert result == []
 
 
 def test_cpp_file_produces_zero_patterns_and_no_crash(tmp_path):

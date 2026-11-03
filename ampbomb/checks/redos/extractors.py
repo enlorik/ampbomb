@@ -20,30 +20,31 @@ SCAN_EXTS = frozenset(EXT_TO_LANG)
 # part of what makes some patterns slow.
 _PY_UNANCHORED_METHODS = frozenset({"search", "findall", "finditer", "sub", "split"})
 
+# Every quoted-literal body below follows the same "ordinary char" branch
+# excludes `\` (not just the delimiter) so it never overlaps with the
+# "escaped char" (`\\.`) branch - each position has exactly one way to be
+# consumed, so the body can be unbounded (`+?`) without the engine ever
+# needing to backtrack and try the other branch on a run of backslashes.
 _PY_EXTRACTOR = re.compile(
     r're\s*\.\s*(compile|search|match|fullmatch|findall|finditer|sub|split)'
-    r'\s*\(\s*(r)?(["\'])((?:\\.|(?!\3).)+?)\3'
+    r'\s*\(\s*(r)?(["\'])((?:\\.|(?!\3)[^\\])+?)\3'
 )
-_JS_REGEXP = re.compile(r'new\s+RegExp\s*\(\s*(["\'])((?:\\.|(?!\1).)+?)\1')
-# The body's "ordinary char" branch excludes `\` (not just `/` and `\n`) so it
-# never overlaps with the "escaped char" branch - each position in a literal
-# has exactly one way to be consumed, so the body can be unbounded (`*?`)
-# without the engine ever needing to backtrack and try the other branch.
+_JS_REGEXP = re.compile(r'new\s+RegExp\s*\(\s*(["\'])((?:\\.|(?!\1)[^\\])+?)\1')
 _JS_LITERAL = re.compile(
     r'(?:=|return|[(,\[!&|:])\s*\/((?:\\.|[^/\n*\s\\])(?:\\.|[^/\n\\])*?)\/([gimsuy]{0,6})'
     r'(?=\s*[;),.\]|&?]|\s*$)'
 )
 _GO_EXTRACTOR = re.compile(
     r'regexp\s*\.\s*(?:MustCompile|Compile)\s*\(\s*'
-    r'(?:`([^`]+)`|(["\'])((?:\\.|(?!\2).)+?)\2)'
+    r'(?:`([^`]+)`|(["\'])((?:\\.|(?!\2)[^\\])+?)\2)'
 )
-_RS_EXTRACTOR = re.compile(r'Regex\s*::\s*new\s*\(\s*(r)?(["\'])((?:\\.|(?!\2).)+?)\2')
-_RUBY_REGEXP_NEW = re.compile(r'Regexp\s*\.\s*new\s*\(\s*(["\'])((?:\\.|(?!\1).)+?)\1')
+_RS_EXTRACTOR = re.compile(r'Regex\s*::\s*new\s*\(\s*(r)?(["\'])((?:\\.|(?!\2)[^\\])+?)\2')
+_RUBY_REGEXP_NEW = re.compile(r'Regexp\s*\.\s*new\s*\(\s*(["\'])((?:\\.|(?!\1)[^\\])+?)\1')
 _RUBY_LITERAL = re.compile(
     r'(?:=~|!~|=|return|[(,\[!&|:])\s*\/((?:\\.|[^/\n*\s\\])(?:\\.|[^/\n\\])*?)\/[imxo]{0,4}'
     r'(?=\s*[;),.\]|&?]|\s*$)'
 )
-_JAVA_EXTRACTOR = re.compile(r'Pattern\s*\.\s*compile\s*\(\s*(["\'])((?:\\.|(?!\1).)+?)\1')
+_JAVA_EXTRACTOR = re.compile(r'Pattern\s*\.\s*compile\s*\(\s*(["\'])((?:\\.|(?!\1)[^\\])+?)\1')
 
 
 def _unescape_backslashes(text: str, quote: str = '"') -> str:
