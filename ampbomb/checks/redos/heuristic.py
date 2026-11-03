@@ -5,7 +5,12 @@ import re
 # match the empty string or backtrack internally an unbounded number of
 # times.
 _REPEAT_RE = re.compile(r'[+*]|\{\d+,?\d*\}')
-_INNER_SUSPICIOUS_RE = re.compile(r'[+*]|\{\d+,?\d*\}|\|')
+# `?` belongs here too: a group repeated many times whose body can itself
+# match the empty string (an optional atom, (a?){100}) is just as ambiguous
+# as one that can match multiple lengths via +/*/{m,n} - the engine still
+# has to try every split of "how many of the 100 repetitions actually
+# consumed a character" once the trailing requirement fails to line up.
+_INNER_SUSPICIOUS_RE = re.compile(r'[+*?]|\{\d+,?\d*\}|\|')
 
 # Structural shapes that commonly cause catastrophic backtracking and don't
 # involve a parenthesized group at all. This is a cheap pre-filter only: a

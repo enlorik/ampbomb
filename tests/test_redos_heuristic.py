@@ -16,6 +16,15 @@ def test_alternation_group_is_suspicious():
     assert is_suspicious("(a|b)+$")
 
 
+def test_group_with_optional_inner_atom_is_suspicious():
+    # A group repeated many times whose body can itself match the empty
+    # string ((a?){100}) is just as ambiguous as one with a +/*/{m,n} inner
+    # quantifier - there are many ways to split "how many of the 100
+    # repetitions consumed a character" once a trailing requirement fails
+    # to line up at the end.
+    assert is_suspicious("(a?){100}$")
+
+
 def test_dot_star_group_is_suspicious():
     assert is_suspicious("(.*)+$")
 

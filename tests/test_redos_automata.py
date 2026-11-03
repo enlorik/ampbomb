@@ -132,6 +132,22 @@ def test_go_and_rust_patterns_are_never_flagged_even_if_catastrophic():
     assert "validator.rs" not in flagged_files
 
 
+def test_group_with_optional_inner_atom_passes_heuristic_and_is_flagged():
+    # (a?){100} has no +/*/{m,n} inside the repeated group, only `?`, but
+    # the group can still match a variable number of characters across its
+    # repetitions - just as ambiguous as (a+){2,} once a trailing
+    # requirement forces the engine to try every split.
+    from ampbomb.checks.redos.heuristic import is_suspicious
+
+    pattern = r"^(a?){100}a{100}$"
+    assert is_suspicious(pattern)
+
+    result = automata.check_pattern(pattern)
+
+    assert result.vulnerable is True
+    assert result.attack_string
+
+
 def test_single_quantified_atom_passes_heuristic_when_unanchored_and_is_flagged():
     # \d+$ has no nested group or adjacent-atom shape at all, but re.search
     # retries the match starting at every position, so each of the O(n)
@@ -162,6 +178,7 @@ def test_vulnerable_fixtures_are_flagged():
         "Validator.java",
         "unicode_word_class.py",
         "trailing_digits_search.py",
+        "optional_inner_atom.py",
     }
 
 
