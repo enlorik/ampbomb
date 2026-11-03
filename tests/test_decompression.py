@@ -71,7 +71,7 @@ def test_js_brotli_decompress_with_no_guard_is_flagged():
     assert any(f.rule_id == "decompression.unbounded-window-decompress" for f in findings)
 
 
-def test_js_brotli_with_large_window_set_is_not_flagged():
+def test_js_brotli_with_running_size_guard_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "brotli_loop.js")
     assert findings == []
 
@@ -83,4 +83,21 @@ def test_js_zstd_decompress_with_no_guard_is_flagged():
 
 def test_js_zstd_with_running_size_guard_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "zstd_loop.js")
+    assert findings == []
+
+
+def test_unrelated_guard_in_same_loop_does_not_suppress_finding():
+    findings = _run(_TESTDATA / "vulnerable" / "brotli_unrelated_guard.py")
+    assert len(findings) == 1
+    assert findings[0].rule_id == "decompression.unbounded-window-decompress"
+
+
+def test_js_file_using_both_brotli_and_zstd_flags_the_unguarded_one():
+    findings = _run(_TESTDATA / "vulnerable" / "js_mixed_brotli_zstd.js")
+    assert len(findings) == 1
+    assert "zstd" in findings[0].message
+
+
+def test_unrelated_process_call_is_not_misclassified_as_brotli():
+    findings = _run(_TESTDATA / "safe" / "brotli_unrelated_receiver.py")
     assert findings == []

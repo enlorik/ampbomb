@@ -18,18 +18,17 @@ _GUARD_NAME_RE = re.compile(r"(?i)max|limit|cap")
 _ZSTD_WINDOW_CAP_KWARG = "max_window_size"
 
 _BROTLI_METHODS = {"process", "decompress"}
-_ZSTD_METHOD = "decompressobj"
+_BROTLI_CTOR_NAMES = {"Decompressor"}
+_ZSTD_METHOD = "decompress"
+_ZSTD_CTOR_NAMES = {"decompressobj"}
 
 _JS_BROTLI_HINT = re.compile(r"brotliDecompress")
 _JS_ZSTD_HINT = re.compile(r"@mongodb-js/zstd")
 _JS_BROTLI_CALL_RE = re.compile(r"brotliDecompress(?:Sync)?\s*\(")
 _JS_ZSTD_CALL_RE = re.compile(r"\bdecompress\s*\(")
-# zlib.constants.BROTLI_DECODER_PARAM_LARGE_WINDOW is a real Node option
-# accepted by zlib.brotliDecompress(Sync). @mongodb-js/zstd's decompress()
-# takes a single buffer argument and has no options at all, so zstd has no
-# equivalent text guard - only the running-size+break pattern applies to it.
-_JS_BROTLI_WINDOW_GUARD = re.compile(r"LARGE_WINDOW")
-_JS_GUARD_LINE_RE = re.compile(r"(?i)(max|limit|cap)\w*\s*[<>]|[<>]\s*\w*(max|limit|cap)")
+# Node's BROTLI_DECODER_PARAM_LARGE_WINDOW only enables large-window decoding;
+# it is not a size cap, so it must never suppress a finding on its own.
+_JS_SIZE_ACCUM_RE = re.compile(r"\b(\w+)\s*\+=\s*[^;\n]*\.length\b")
 _JS_BREAK_RE = re.compile(r"\bbreak\b")
 
 
@@ -54,22 +53,31 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     if not uses_brotli and not uses_zstd:
         return []
 
+    brotli_vars = _decompressor_names(tree, _BROTLI_CTOR_NAMES) if uses_brotli else set()
+    zstd_vars = _decompressor_names(tree, _ZSTD_CTOR_NAMES) if uses_zstd else set()
+
     findings = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
 
-        if uses_brotli and node.func.attr in _BROTLI_METHODS:
+        receiver_name = _name_of(node.func.value)
+        if (
+            uses_brotli
+            and node.func.attr in _BROTLI_METHODS
+            and receiver_name in brotli_vars
+        ):
             library = "brotli"
-        elif uses_zstd and node.func.attr == _ZSTD_METHOD:
+        elif uses_zstd and node.func.attr == _ZSTD_METHOD and receiver_name in zstd_vars:
             library = "zstandard"
         else:
             continue
 
+        loop = _enclosing_loop(tree, node)
         scope = _enclosing_scope(tree, node)
         if library == "zstandard" and _scope_has_zstd_window_cap(scope):
             continue
-        if _scope_has_running_size_guard(scope):
+        if loop is not None and _loop_has_running_size_guard(loop):
             continue
 
         if library == "brotli":
@@ -96,6 +104,22 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     return findings
 
 
+def _decompressor_names(tree: ast.AST, ctor_names: set[str]) -> set[str]:
+    """Local variables bound to the result of one of `ctor_names` (e.g. `x = y.Decompressor()`)."""
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+            continue
+        target = node.targets[0]
+        value = node.value
+        if not (isinstance(target, ast.Name) and isinstance(value, ast.Call)):
+            continue
+        func = value.func
+        if isinstance(func, ast.Attribute) and func.attr in ctor_names:
+            names.add(target.id)
+    return names
+
+
 def _enclosing_scope(tree: ast.AST, call_node: ast.Call) -> ast.AST:
     scope = tree
     for node in ast.walk(tree):
@@ -104,6 +128,16 @@ def _enclosing_scope(tree: ast.AST, call_node: ast.Call) -> ast.AST:
         ):
             scope = node
     return scope
+
+
+def _enclosing_loop(tree: ast.AST, call_node: ast.Call) -> ast.AST | None:
+    loop = None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.For, ast.While)) and any(
+            n is call_node for n in ast.walk(node)
+        ):
+            loop = node
+    return loop
 
 
 def _scope_has_zstd_window_cap(scope: ast.AST) -> bool:
@@ -119,22 +153,47 @@ def _scope_has_zstd_window_cap(scope: ast.AST) -> bool:
     return False
 
 
-def _scope_has_running_size_guard(scope: ast.AST) -> bool:
-    for node in ast.walk(scope):
-        if not isinstance(node, (ast.For, ast.While)):
-            continue
-        has_guard_compare = any(
-            isinstance(n, ast.Compare)
-            and any(
-                _name_of(side) and _GUARD_NAME_RE.search(_name_of(side))
-                for side in [n.left, *n.comparators]
-            )
-            for n in ast.walk(node)
+def _loop_has_running_size_guard(loop: ast.AST) -> bool:
+    size_vars = _accumulated_size_vars(loop)
+    if not size_vars:
+        return False
+    has_guard_compare = any(
+        isinstance(n, ast.Compare)
+        and any(_name_of(side) in size_vars for side in [n.left, *n.comparators])
+        and any(
+            _name_of(side) and _GUARD_NAME_RE.search(_name_of(side))
+            for side in [n.left, *n.comparators]
         )
-        has_break = any(isinstance(n, ast.Break) for n in ast.walk(node))
-        if has_guard_compare and has_break:
-            return True
-    return False
+        for n in ast.walk(loop)
+    )
+    has_break = any(isinstance(n, ast.Break) for n in ast.walk(loop))
+    return has_guard_compare and has_break
+
+
+def _accumulated_size_vars(loop: ast.AST) -> set[str]:
+    """Local variables incremented by a `len(...)` call inside the loop."""
+    names: set[str] = set()
+    for node in ast.walk(loop):
+        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
+            if _contains_len_call(node.value):
+                names.add(node.target.id)
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.BinOp)
+            and isinstance(node.value.op, ast.Add)
+        ):
+            if _contains_len_call(node.value):
+                names.add(node.targets[0].id)
+    return names
+
+
+def _contains_len_call(node: ast.AST) -> bool:
+    return any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "len"
+        for n in ast.walk(node)
+    )
 
 
 def _name_of(node: ast.AST) -> str | None:
@@ -151,35 +210,80 @@ def _analyze_js(file_path: Path) -> list[Finding]:
     except OSError:
         return []
 
-    uses_brotli = bool(_JS_BROTLI_HINT.search(source))
-    uses_zstd = bool(_JS_ZSTD_HINT.search(source))
-    if not uses_brotli and not uses_zstd:
-        return []
-
-    if uses_brotli:
-        library, call_re = "brotli", _JS_BROTLI_CALL_RE
-        if _JS_BROTLI_WINDOW_GUARD.search(source):
-            return []
-    else:
-        library, call_re = "zstd", _JS_ZSTD_CALL_RE
-
-    if _JS_GUARD_LINE_RE.search(source) and _JS_BREAK_RE.search(source):
-        return []
-
-    findings = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
-        if call_re.search(line):
-            findings.append(
-                Finding(
-                    rule_id=_RULE_ID,
-                    message=(
-                        f"{library} decompress call with no large-window/size-cap "
-                        f"guard and no running-size check"
-                    ),
-                    severity="high",
-                    file_path=str(file_path),
-                    line=lineno,
-                    confidence="medium",
-                )
-            )
+    findings: list[Finding] = []
+    if _JS_BROTLI_HINT.search(source):
+        findings.extend(_analyze_js_library(file_path, source, "brotli", _JS_BROTLI_CALL_RE))
+    if _JS_ZSTD_HINT.search(source):
+        findings.extend(_analyze_js_library(file_path, source, "zstd", _JS_ZSTD_CALL_RE))
     return findings
+
+
+def _analyze_js_library(
+    file_path: Path, source: str, library: str, call_re: re.Pattern
+) -> list[Finding]:
+    findings = []
+    for match in call_re.finditer(source):
+        block = _enclosing_loop_block(source, match.start())
+        if _js_has_running_size_guard(block):
+            continue
+        lineno = source.count("\n", 0, match.start()) + 1
+        findings.append(
+            Finding(
+                rule_id=_RULE_ID,
+                message=(
+                    f"{library} decompress call with no large-window/size-cap "
+                    f"guard and no running-size check"
+                ),
+                severity="high",
+                file_path=str(file_path),
+                line=lineno,
+                confidence="medium",
+            )
+        )
+    return findings
+
+
+_JS_LOOP_HEADER_RE = re.compile(r"\b(?:for|while)\b[^{]*\{")
+
+
+def _enclosing_loop_block(source: str, position: int) -> str:
+    """Innermost for/while block (text) containing `position`, or the whole
+    source if `position` is not inside any loop."""
+    best_block = source
+    best_start = -1
+    for header in _JS_LOOP_HEADER_RE.finditer(source):
+        brace_start = header.end() - 1
+        if brace_start > position:
+            continue
+        depth = 0
+        end = None
+        for i in range(brace_start, len(source)):
+            if source[i] == "{":
+                depth += 1
+            elif source[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        if end is None or end < position:
+            continue
+        if brace_start > best_start:
+            best_start = brace_start
+            best_block = source[brace_start : end + 1]
+    return best_block
+
+
+def _js_has_running_size_guard(source: str) -> bool:
+    accum_vars = set(_JS_SIZE_ACCUM_RE.findall(source))
+    if not accum_vars or not _JS_BREAK_RE.search(source):
+        return False
+    for var in accum_vars:
+        escaped = re.escape(var)
+        guard_re = re.compile(
+            rf"\b{escaped}\b\s*[<>]=?\s*\w*(?:max|limit|cap)\w*"
+            rf"|(?:max|limit|cap)\w*\s*[<>]=?\s*\w*\b{escaped}\b",
+            re.IGNORECASE,
+        )
+        if guard_re.search(source):
+            return True
+    return False
