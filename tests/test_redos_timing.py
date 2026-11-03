@@ -18,6 +18,18 @@ def test_argv_too_long_is_treated_as_not_vulnerable(monkeypatch):
     assert result.vulnerable is False
 
 
+def test_deeply_nested_groups_do_not_crash_the_scan():
+    # A pattern with hundreds of nested groups can blow CPython's own
+    # compile-time recursion limit - that's a real pattern a scan can
+    # legitimately hit (well under the file-size limit), not a syntax
+    # error, and it must not raise out of check_pattern.
+    pattern = "(" * 600 + "a" + ")" * 600 + "+"
+
+    result = timing.check_pattern(pattern, timeout=1.0)
+
+    assert result.vulnerable is False
+
+
 def test_known_vulnerable_pattern_times_out_and_is_flagged():
     result = timing.check_pattern(r"(a+)+$", timeout=1.0, n=30)
 

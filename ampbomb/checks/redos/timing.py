@@ -77,7 +77,11 @@ def check_pattern(
     re_flags = _flags_to_int(flags)
     try:
         re.compile(pattern, re_flags)
-    except re.error:
+    except (re.error, RecursionError):
+        # A pattern with hundreds of nested groups can blow CPython's own
+        # compile-time recursion limit - that's a real pattern a scan can
+        # hit, not a syntax error, but it should leave the pattern
+        # unconfirmed rather than aborting the whole scan.
         return TimingResult(vulnerable=False, attack_string=None)
 
     for shape_name, text in _attack_shapes(n).items():
