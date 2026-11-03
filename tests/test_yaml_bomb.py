@@ -168,3 +168,13 @@ def test_js_yaml_require_destructure_colon_rename_is_flagged():
 def test_js_yaml_require_destructure_plain_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "js_yaml_require_destructure_plain.js")
     assert len(findings) == 1
+
+
+def test_js_yaml_load_all_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "js_yaml_load_all.js")
+    assert len(findings) == 1
+
+
+def test_subclass_of_guarded_loader_with_no_override_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "guarded_loader_subclass.py")
+    assert findings == []

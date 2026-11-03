@@ -31,6 +31,7 @@ _JS_IMPORT_NAMESPACE_RE = re.compile(
 _JS_IMPORT_NAMED_RE = re.compile(
     r"""import\s*\{\s*([^}]*)\}\s*from\s*['"]js-yaml['"]"""
 )
+_JS_YAML_CALL_NAMES = ("load", "loadAll")
 
 
 def analyze(file_path: Path) -> list[Finding]:
@@ -80,7 +81,8 @@ def _analyze_js(file_path: Path) -> list[Finding]:
     if not module_aliases and not bare_load_names:
         return []
 
-    call_patterns = [re.escape(alias) + r"\.load\s*\(" for alias in module_aliases]
+    call_suffix = r"\.(?:" + "|".join(_JS_YAML_CALL_NAMES) + r")\s*\("
+    call_patterns = [re.escape(alias) + call_suffix for alias in module_aliases]
     call_patterns += [r"\b" + re.escape(name) + r"\s*\(" for name in bare_load_names]
     call_re = re.compile("|".join(call_patterns))
 
@@ -251,7 +253,7 @@ def _js_yaml_bindings(source: str) -> tuple[set[str], set[str]]:
             # not the ES-module `as` keyword.
             exported_name, _, local_name = item.partition(":")
             local_name = local_name.strip() or exported_name.strip()
-            if exported_name.strip() == "load":
+            if exported_name.strip() in _JS_YAML_CALL_NAMES:
                 bare_load_names.add(local_name)
 
     for match in _JS_IMPORT_NAMED_RE.finditer(source):
@@ -262,7 +264,7 @@ def _js_yaml_bindings(source: str) -> tuple[set[str], set[str]]:
             parts = item.split(" as ")
             exported_name = parts[0].strip()
             local_name = parts[-1].strip()
-            if exported_name == "load":
+            if exported_name in _JS_YAML_CALL_NAMES:
                 bare_load_names.add(local_name)
 
     return module_aliases, bare_load_names
@@ -321,11 +323,13 @@ def _guarded_loader_class_names(tree: ast.AST) -> set[str]:
     has no effect unless the subclass also calls add_constructor to point
     the tag back at its own override."""
     guarded = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
-        if not any(_is_loader_base(base) for base in node.bases):
-            continue
+    loader_classes = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef) and any(_is_loader_base(base) for base in node.bases)
+    ]
+
+    for node in loader_classes:
         for item in node.body:
             if not isinstance(item, ast.FunctionDef):
                 continue
@@ -340,6 +344,26 @@ def _guarded_loader_class_names(tree: ast.AST) -> set[str]:
                 and _compose_node_enforces_alias_bound(item)
             ):
                 guarded.add(node.name)
+
+    # A locally defined subclass of an already-guarded loader that doesn't
+    # itself override either guard method inherits that protection - run to
+    # a fixed point so multi-level inheritance chains all propagate.
+    changed = True
+    while changed:
+        changed = False
+        for node in loader_classes:
+            if node.name in guarded:
+                continue
+            overridden_methods = {
+                item.name for item in node.body if isinstance(item, ast.FunctionDef)
+            }
+            if "construct_yaml_map" in overridden_methods or "compose_node" in overridden_methods:
+                continue
+            base_names = {_name_of(base) for base in node.bases}
+            if base_names & guarded:
+                guarded.add(node.name)
+                changed = True
+
     return guarded
 
 
