@@ -15,9 +15,17 @@ def test_unbounded_zstd_decompressobj_loop_is_flagged():
     assert findings[0].rule_id == "decompression.unbounded-window-decompress"
 
 
-def test_zstd_with_max_window_size_set_is_not_flagged():
+def test_zstd_with_window_cap_and_running_size_guard_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "zstd_loop.py")
     assert findings == []
+
+
+def test_zstd_window_cap_alone_does_not_suppress_the_finding():
+    # max_window_size only bounds decoder memory for the sliding window, not
+    # total decompressed output, so it must never be treated as a substitute
+    # for an actual running-size check.
+    findings = _run(_TESTDATA / "vulnerable" / "zstd_window_cap_without_size_guard.py")
+    assert len(findings) == 1
 
 
 def test_zstd_with_running_size_guard_breaking_loop_is_not_flagged():
@@ -103,12 +111,21 @@ def test_unrelated_process_call_is_not_misclassified_as_brotli():
     assert findings == []
 
 
-def test_capped_zstd_instance_does_not_hide_an_unrelated_uncapped_one():
+def test_a_window_cap_on_one_instance_does_not_suppress_an_unrelated_one():
+    # Window caps don't suppress findings at all anymore (they're not a real
+    # output limit), so both the nominally "bounded" and the unbounded
+    # instance here are expected to be flagged independently.
     findings = _run(
         _TESTDATA / "vulnerable" / "zstd_capped_instance_does_not_cover_uncapped.py"
     )
+    assert len(findings) == 2
+
+
+def test_unguarded_instance_is_flagged_despite_a_guarded_sibling_sharing_its_local_names():
+    findings = _run(
+        _TESTDATA / "vulnerable" / "zstd_same_local_names_different_functions.py"
+    )
     assert len(findings) == 1
-    assert findings[0].line == 19
 
 
 def test_brotli_running_size_guard_that_raises_is_not_flagged():

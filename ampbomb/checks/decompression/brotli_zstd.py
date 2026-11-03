@@ -6,16 +6,16 @@ from ampbomb.checks.base import Finding
 
 _RULE_ID = "decompression.unbounded-window-decompress"
 
-# brotli's Decompressor() (the `brotli` PyPI package) takes no constructor
-# arguments at all, so there is no window/size-cap option to detect for it in
-# Python - the only real mitigation is a running-size check that breaks the
-# loop. The `brotli` package's streaming method is .process(); the
-# `brotlicffi` package also exposes .decompress() as an alias, so both are
-# treated as decompress call sites. zstandard.ZstdDecompressor does expose a
-# real, working window cap via the max_window_size constructor kwarg, which
-# is what we look for.
+# Neither brotli's Decompressor() nor zstandard's max_window_size bounds the
+# *output* of a decompression: brotli's Decompressor() takes no constructor
+# arguments at all, and max_window_size only limits the decoder's sliding-
+# window memory, not the total bytes a stream can expand to (verified against
+# libzstd: a stream respecting a 1KB window limit still expanded 65KB into
+# 16MB). The only real mitigation for either library is a running-size check
+# that breaks the loop. The `brotli` package's streaming method is .process();
+# the `brotlicffi` package also exposes .decompress() as an alias, so both are
+# treated as decompress call sites.
 _GUARD_NAME_RE = re.compile(r"(?i)max|limit|cap")
-_ZSTD_WINDOW_CAP_KWARG = "max_window_size"
 
 _BROTLI_METHODS = {"process", "decompress"}
 _BROTLI_CTOR_NAMES = {"Decompressor"}
@@ -56,29 +56,25 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     if not uses_brotli and not uses_zstd:
         return []
 
-    brotli_vars = _decompressor_names(tree, _BROTLI_CTOR_NAMES) if uses_brotli else set()
-    zstd_vars = _decompressor_names(tree, _ZSTD_CTOR_NAMES) if uses_zstd else set()
-
     findings = []
     for node in ast.walk(tree):
         if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
             continue
 
         receiver_name = _name_of(node.func.value)
-        if (
-            uses_brotli
-            and node.func.attr in _BROTLI_METHODS
-            and receiver_name in brotli_vars
-        ):
-            library = "brotli"
-        elif uses_zstd and node.func.attr == _ZSTD_METHOD and receiver_name in zstd_vars:
-            library = "zstandard"
-        else:
+        scope = _enclosing_scope(tree, node)
+
+        library = None
+        if uses_brotli and node.func.attr in _BROTLI_METHODS:
+            if receiver_name in _decompressor_names(scope, _BROTLI_CTOR_NAMES):
+                library = "brotli"
+        if library is None and uses_zstd and node.func.attr == _ZSTD_METHOD:
+            if receiver_name in _decompressor_names(scope, _ZSTD_CTOR_NAMES):
+                library = "zstandard"
+        if library is None:
             continue
 
         loop = _enclosing_loop(tree, node)
-        if library == "zstandard" and _zstd_decompressor_has_window_cap(tree, receiver_name):
-            continue
         if loop is not None and _loop_has_running_size_guard(loop):
             continue
 
@@ -89,8 +85,8 @@ def _analyze_python(file_path: Path) -> list[Finding]:
             )
         else:
             message = (
-                "zstandard decompress call with no max_window_size cap and "
-                "no running-size check"
+                "zstandard decompress call with no running-size check "
+                "(max_window_size only bounds decoder memory, not output size)"
             )
 
         findings.append(
@@ -106,13 +102,15 @@ def _analyze_python(file_path: Path) -> list[Finding]:
     return findings
 
 
-def _decompressor_assignments(tree: ast.AST, ctor_names: set[str]) -> dict[str, ast.Call]:
-    """Map local variable name -> the Call it was assigned from, for
-    assignments whose call is one of `ctor_names` - either accessed as an
-    attribute (`x = y.Decompressor()`) or bound directly by a `from ...
-    import Decompressor` style import (`x = Decompressor()`)."""
-    assignments: dict[str, ast.Call] = {}
-    for node in ast.walk(tree):
+def _decompressor_names(scope: ast.AST, ctor_names: set[str]) -> set[str]:
+    """Local variable names bound to one of `ctor_names` within `scope` -
+    either accessed as an attribute (`x = y.Decompressor()`) or bound
+    directly by a `from ... import Decompressor` style import
+    (`x = Decompressor()`). Scoped to the enclosing function (not the whole
+    file) so two different functions reusing the same local variable name
+    for differently-guarded instances can't be confused with each other."""
+    names: set[str] = set()
+    for node in ast.walk(scope):
         if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
             continue
         target = node.targets[0]
@@ -122,12 +120,18 @@ def _decompressor_assignments(tree: ast.AST, ctor_names: set[str]) -> dict[str, 
         func = value.func
         callee_name = func.attr if isinstance(func, ast.Attribute) else _name_of(func)
         if callee_name in ctor_names:
-            assignments[target.id] = value
-    return assignments
+            names.add(target.id)
+    return names
 
 
-def _decompressor_names(tree: ast.AST, ctor_names: set[str]) -> set[str]:
-    return set(_decompressor_assignments(tree, ctor_names))
+def _enclosing_scope(tree: ast.AST, call_node: ast.Call) -> ast.AST:
+    scope = tree
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+            n is call_node for n in ast.walk(node)
+        ):
+            scope = node
+    return scope
 
 
 def _enclosing_loop(tree: ast.AST, call_node: ast.Call) -> ast.AST | None:
@@ -138,36 +142,6 @@ def _enclosing_loop(tree: ast.AST, call_node: ast.Call) -> ast.AST | None:
         ):
             loop = node
     return loop
-
-
-def _zstd_decompressor_has_window_cap(tree: ast.AST, decompressor_var: str | None) -> bool:
-    """True if the specific ZstdDecompressor instance that `decompressor_var`
-    (a `.decompressobj()` call) was created from was itself constructed with
-    max_window_size - not just any capped instance anywhere in the file."""
-    if decompressor_var is None:
-        return False
-    decompressobj_calls = _decompressor_assignments(tree, _ZSTD_CTOR_NAMES)
-    decompressobj_call = decompressobj_calls.get(decompressor_var)
-    if decompressobj_call is None:
-        return False
-
-    receiver = decompressobj_call.func.value
-    if isinstance(receiver, ast.Call):
-        return _is_capped_zstd_ctor_call(receiver)
-    if isinstance(receiver, ast.Name):
-        ctor_calls = _decompressor_assignments(tree, {"ZstdDecompressor"})
-        ctor_call = ctor_calls.get(receiver.id)
-        if ctor_call is not None:
-            return _is_capped_zstd_ctor_call(ctor_call)
-    return False
-
-
-def _is_capped_zstd_ctor_call(call: ast.Call) -> bool:
-    func = call.func
-    callee_name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", None)
-    if callee_name != "ZstdDecompressor":
-        return False
-    return any(kw.arg == _ZSTD_WINDOW_CAP_KWARG for kw in call.keywords)
 
 
 def _loop_has_running_size_guard(loop: ast.AST) -> bool:
