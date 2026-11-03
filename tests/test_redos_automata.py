@@ -53,6 +53,22 @@ def test_disjoint_separator_pattern_passes_heuristic_but_is_not_flagged(pattern)
     assert result.attack_string is None
 
 
+def test_brace_quantifier_on_a_group_passes_heuristic_and_is_flagged():
+    # (a+){2,} is just as vulnerable as (a+)+ - a brace quantifier repeats
+    # the group the same unbounded number of times - but the structural
+    # pre-filter only recognized +/* after a group, so this never even
+    # reached confirmation.
+    from ampbomb.checks.redos.heuristic import is_suspicious
+
+    pattern = r"^(a+){2,}$"
+    assert is_suspicious(pattern)
+
+    result = automata.check_pattern(pattern)
+
+    assert result.vulnerable is True
+    assert result.attack_string
+
+
 def test_full_match_pattern_is_flagged_even_though_prefix_match_looks_safe():
     # Anchoring at ^ alone (the re.match default) lets redos-detector treat
     # anything after the pattern as optional trailing input, which reads as
