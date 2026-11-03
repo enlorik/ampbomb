@@ -395,3 +395,47 @@ def test_dense_mutual_call_graph_does_not_blow_up(tmp_path):
 
     assert elapsed < 5.0
     assert len(findings) == n * (n - 1)
+
+
+def test_deeply_nested_literal_does_not_crash_the_scanner(tmp_path):
+    # A file with no functions at all, just deeply nested syntax - the
+    # recursive tree-walk used to blow Python's own call-stack recursion
+    # limit on shapes like this and crash the whole scan instead of just
+    # reporting zero findings.
+    depth = 1200
+    source_path = tmp_path / "deeply_nested.js"
+    source_path.write_text("[" * depth + "]" * depth + ";\n")
+
+    findings = RecursiveDepthCheck().run(source_path)
+
+    assert findings == []
+
+
+def test_outer_calling_a_nested_helper_is_resolved_for_mutual_recursion():
+    # `outer` calls its own nested `inner`, which calls back into `outer` -
+    # genuine mutual recursion. Resolving a bare call from the scope
+    # enclosing the caller (skipping the caller's own locals) missed the
+    # outer-to-inner edge entirely, since `inner` is registered as a local
+    # of `outer`, not of whatever encloses `outer`.
+    findings = _run(_TESTDATA / "vulnerable" / "nested_mutual_recursion.py")
+    assert len(findings) == 2
+    assert all(f.confidence == "high" for f in findings)
+
+
+def test_full_copy_slice_is_not_mistaken_for_a_shrink():
+    # `items[:]` is a full copy, not a narrower view - unlike `items[1:]` or
+    # `items[:-1]`, it never gets any smaller call over call, so it must not
+    # be accepted as a base-case guard.
+    findings = _run(_TESTDATA / "vulnerable" / "full_copy_fake_shrink.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_counter_increment_only_on_a_conditional_path_is_flagged():
+    # `n` is only incremented inside `if flag:`, but the call after it runs
+    # regardless of `flag`. With `flag=False`, `n` never moves and the
+    # `n >= 10` guard never fires - textual position before the call isn't
+    # enough, the increment has to be on the call's own guaranteed path.
+    findings = _run(_TESTDATA / "vulnerable" / "counter_increment_off_path.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"

@@ -83,9 +83,14 @@ def parse_file(path: Path):
 
 
 def _walk(node):
-    yield node
-    for child in node.children:
-        yield from _walk(child)
+    """Pre-order traversal, iterative so a deeply nested tree (thousands of
+    nested literals, for instance) can't exceed Python's own call-stack
+    recursion limit and crash the whole scan."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        stack.extend(reversed(current.children))
 
 
 def _walk_own_scope(node):
@@ -94,12 +99,16 @@ def _walk_own_scope(node):
     increments, or call sites: a nested helper's unrelated `if`/counter
     (or a locally-defined class's methods) must not be mistaken for a guard
     on the outer function's recursion - each nested def is discovered and
-    analyzed separately as its own entry by find_function_defs."""
-    yield node
-    for child in node.children:
-        if child.type in _FUNCTION_KINDS or child.type in _CLASS_KINDS:
-            continue
-        yield from _walk_own_scope(child)
+    analyzed separately as its own entry by find_function_defs. Iterative
+    for the same reason as _walk above."""
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        yield current
+        children = [
+            c for c in current.children if c.type not in _FUNCTION_KINDS and c.type not in _CLASS_KINDS
+        ]
+        stack.extend(reversed(children))
 
 
 def _negated_argument(node):
@@ -205,15 +214,15 @@ def _build_lookup_indices(functions: dict[object, FunctionInfo]):
 
 
 def _resolve_bare_name(name: str, caller_node, locals_by_scope: dict):
-    """Resolve a bare call from the caller's own enclosing-scope chain
-    outward: the caller's immediately enclosing function's locals first
-    (where the caller's own nested siblings - and the caller itself, since
-    a nested def is a local in its *parent's* scope - live), then that
-    scope's own enclosing function, and so on out to module scope. This is
-    what makes a nested helper's self-recursion resolve to itself instead
+    """Resolve a bare call from the caller's own scope outward: the
+    caller's own locals first (functions nested directly inside it, which
+    is where a call from inside the caller to one of its own nested
+    helpers resolves), then its enclosing function's locals, and so on out
+    to module scope. This is what makes a nested helper's self-recursion -
+    and a caller invoking its own nested helper - resolve correctly instead
     of colliding with an unrelated same-named function somewhere else in
     the file."""
-    scope = _enclosing_function(caller_node)
+    scope = caller_node
     while True:
         bucket = locals_by_scope.get(scope)
         if bucket and name in bucket:
@@ -720,14 +729,13 @@ def evaluate_guard(
     if-statements are independent alternatives - any single site that by
     itself confirms termination is enough, regardless of what any other
     site found."""
-    call_start = call_node.start_byte
 
     def leaf_fn(ident, other_operand, operator, wraps_call):
         expected_deltas = required_delta_for_termination(operator, wraps_call)
         if expected_deltas is None:
             return "invalid"
         incremented = any(
-            has_increment_before(function_node, ident, call_start, source, delta)
+            has_increment_before(function_node, ident, call_node, source, delta)
             or call_argument_increments(call_node, ident, source, delta)
             for delta in expected_deltas
         )
@@ -786,18 +794,26 @@ _UPDATE_EXPRESSION_DELTA = {"++": "+", "--": "-"}
 
 
 def has_increment_before(
-    function_node, variable: str, before_byte: int, source: bytes, expected_delta: str
+    function_node, variable: str, call_node, source: bytes, expected_delta: str
 ) -> bool:
     """True if `variable` is moved specifically in `expected_delta`'s
-    direction ("+" or "-") before `before_byte`. Direction matters: a
-    guard that needs the counter rising to terminate is not satisfied by a
-    decrement, and vice versa."""
+    direction ("+" or "-") somewhere guaranteed to run before `call_node`
+    is reached - not just anywhere earlier in the function's text. An
+    increment buried in a conditional branch that the call's own path
+    doesn't go through (`if flag: n += 1` ahead of an unconditional call)
+    must not count, the same sibling-path requirement `_find_guard_sites`
+    applies to guards. Direction matters too: a guard that needs the
+    counter rising to terminate is not satisfied by a decrement, and vice
+    versa."""
     body = function_node.child_by_field_name("body")
     if body is None:
         return False
+    before_byte = call_node.start_byte
+    path_blocks = list(_blocks_on_path_to_call(call_node, body))
     for node in _walk_own_scope(body):
         if node.start_byte >= before_byte:
             continue
+        moved_variable = None
         if node.type == "update_expression":
             argument = node.child_by_field_name("argument")
             op = _operator_token(node)
@@ -806,7 +822,7 @@ def has_increment_before(
                 and _text(argument, source) == variable
                 and _UPDATE_EXPRESSION_DELTA.get(op) == expected_delta
             ):
-                return True
+                moved_variable = variable
         elif node.type in _AUGASSIGN_KINDS:
             left = node.child_by_field_name("left")
             op = _operator_token(node)
@@ -815,7 +831,7 @@ def has_increment_before(
                 and _text(left, source) == variable
                 and _AUGASSIGN_DELTA.get(op) == expected_delta
             ):
-                return True
+                moved_variable = variable
         elif node.type in _ASSIGN_KINDS:
             left = node.child_by_field_name("left")
             right = node.child_by_field_name("right")
@@ -828,7 +844,29 @@ def has_increment_before(
             ):
                 right_left, _ = _left_right(right)
                 if right_left is not None and _text(right_left, source) == variable:
-                    return True
+                    moved_variable = variable
+        if moved_variable is not None and _is_on_guaranteed_path(node, path_blocks):
+            return True
+    return False
+
+
+_STATEMENT_WRAPPER_KINDS = {"expression_statement"}
+
+
+def _is_on_guaranteed_path(node, path_blocks) -> bool:
+    """True if `node` is a block-level sibling statement on the guaranteed
+    path to the call, the same test `_is_sibling_guard_before_call` applies
+    to a guarding if-statement itself. Unwraps at most one level of a pure
+    syntactic wrapper (JS/TS wraps `n++`/`n += 1` in an expression_statement
+    that Python has no equivalent for) - but must not climb any further:
+    walking up through an actual conditional (an enclosing if's consequence
+    block) would wrongly validate an increment that only runs on some
+    branches as if it were unconditional."""
+    if _is_sibling_guard_before_call(node, path_blocks):
+        return True
+    parent = node.parent
+    if parent is not None and parent.type in _STATEMENT_WRAPPER_KINDS:
+        return _is_sibling_guard_before_call(parent, path_blocks)
     return False
 
 
@@ -887,7 +925,10 @@ def call_shrinks_param(call_node, params: set[str], source: bytes) -> bool:
     param - a slice/subscript on it (`items[1:]`) or a slice-style method
     call (`items.slice(1)`). Deliberately narrower than "the param name
     appears in the argument text": `items + [1]` also contains `items` but
-    grows the value, and must not be mistaken for a shrink."""
+    grows the value, and must not be mistaken for a shrink. A slice/method
+    call also has to actually narrow the value - `items[:]`, `.slice()`,
+    and `.slice(0)` are full copies, not shrinks, and must not count
+    either."""
     args_node = call_node.child_by_field_name("arguments")
     if args_node is None:
         return False
@@ -900,6 +941,7 @@ def call_shrinks_param(call_node, params: set[str], source: bytes) -> bool:
                 and index is not None
                 and index.type == "slice"
                 and _text(value, source).strip() in params
+                and len(index.named_children) > 0
             ):
                 return True
         elif arg.type == "call_expression":
@@ -913,6 +955,20 @@ def call_shrinks_param(call_node, params: set[str], source: bytes) -> bool:
                 and prop is not None
                 and _text(obj, source).strip() in params
                 and _text(prop, source) in _SLICE_METHOD_NAMES
+                and _slice_call_narrows(arg, source)
             ):
                 return True
     return False
+
+
+def _slice_call_narrows(call_node, source: bytes) -> bool:
+    """`.slice(1)`/`.slice(0, -1)`/`.substring(1)` actually narrow the
+    value; `.slice()` and `.slice(0)` are identity copies of the whole
+    thing and don't shrink anything."""
+    args_node = call_node.child_by_field_name("arguments")
+    args = args_node.named_children if args_node is not None else []
+    if not args:
+        return False
+    if len(args) == 1:
+        return _text(args[0], source).strip() != "0"
+    return True
