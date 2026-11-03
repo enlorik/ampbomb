@@ -156,7 +156,7 @@ def _analyze_js(file_path: Path) -> list[Finding]:
     if not module_aliases and not bare_load_names:
         return []
 
-    call_suffix = r"\.(?:" + "|".join(_JS_YAML_CALL_NAMES) + r")\s*\("
+    call_suffix = r"\s*\.\s*(?:" + "|".join(_JS_YAML_CALL_NAMES) + r")\s*\("
     call_source = _strip_js_string_literals(source)
     shadow_ranges = _js_function_param_shadow_ranges(call_source, module_aliases | bare_load_names)
 

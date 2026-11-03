@@ -333,3 +333,8 @@ def test_if_body_call_is_not_double_counted():
 def test_with_statement_variable_shadows_import_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "with_statement_variable_shadows_import.py")
     assert findings == []
+
+
+def test_js_yaml_call_with_spaced_dot_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "js_yaml_call_with_spaced_dot.js")
+    assert len(findings) == 1
