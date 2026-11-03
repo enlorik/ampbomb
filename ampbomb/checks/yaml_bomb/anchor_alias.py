@@ -75,6 +75,7 @@ def _analyze_js(file_path: Path) -> list[Finding]:
     except OSError:
         return []
 
+    source = _strip_js_comments(source)
     module_aliases, bare_load_names = _js_yaml_bindings(source)
     if not module_aliases and not bare_load_names:
         return []
@@ -83,8 +84,9 @@ def _analyze_js(file_path: Path) -> list[Finding]:
     call_patterns += [r"\b" + re.escape(name) + r"\s*\(" for name in bare_load_names]
     call_re = re.compile("|".join(call_patterns))
 
+    call_source = _strip_js_string_literals(source)
     findings = []
-    for lineno, line in enumerate(source.splitlines(), start=1):
+    for lineno, line in enumerate(call_source.splitlines(), start=1):
         if call_re.search(line):
             findings.append(
                 Finding(
@@ -97,6 +99,84 @@ def _analyze_js(file_path: Path) -> list[Finding]:
                 )
             )
     return findings
+
+
+def _strip_js_comments(source: str) -> str:
+    """Blank out // line comments and /* block */ comments (preserving
+    newlines and overall length) so a disabled call like
+    `// yaml.load(raw)` or a commented-out import doesn't get analyzed as
+    live code."""
+    result = []
+    i = 0
+    n = len(source)
+    in_string = None
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_string:
+            result.append(ch)
+            if ch == "\\" and i + 1 < n:
+                result.append(nxt)
+                i += 2
+                continue
+            if ch == in_string:
+                in_string = None
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_string = ch
+            result.append(ch)
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            end = source.find("\n", i)
+            end = n if end == -1 else end
+            result.append(" " * (end - i))
+            i = end
+            continue
+        if ch == "/" and nxt == "*":
+            end = source.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            result.append("".join(c if c == "\n" else " " for c in source[i:end]))
+            i = end
+            continue
+        result.append(ch)
+        i += 1
+    return "".join(result)
+
+
+def _strip_js_string_literals(source: str) -> str:
+    """Blank out the contents of string/template literals (preserving
+    newlines and overall length) so call-site matching never fires on text
+    that merely looks like a call inside a string, e.g. a config value or
+    example embedded as a string constant."""
+    result = []
+    i = 0
+    n = len(source)
+    in_string = None
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if in_string:
+            if ch == "\\" and i + 1 < n:
+                result.append("  " if nxt != "\n" else " \n")
+                i += 2
+                continue
+            if ch == in_string:
+                in_string = None
+                result.append(ch)
+            else:
+                result.append(ch if ch == "\n" else " ")
+            i += 1
+            continue
+        if ch in ("'", '"', "`"):
+            in_string = ch
+            result.append(ch)
+            i += 1
+            continue
+        result.append(ch)
+        i += 1
+    return "".join(result)
 
 
 def _js_yaml_bindings(source: str) -> tuple[set[str], set[str]]:
@@ -195,9 +275,24 @@ def _guarded_loader_class_names(tree: ast.AST) -> set[str]:
                     tree, node.name
                 ):
                     guarded.add(node.name)
-            elif item.name == "compose_node" and _compose_node_enforces_alias_bound(item):
+            elif (
+                item.name == "compose_node"
+                and not _has_c_accelerated_base(node)
+                and _compose_node_enforces_alias_bound(item)
+            ):
                 guarded.add(node.name)
     return guarded
+
+
+_C_LOADER_NAMES = {"CLoader", "CSafeLoader", "CUnsafeLoader", "CBaseLoader", "CDangerLoader"}
+
+
+def _has_c_accelerated_base(class_node: ast.ClassDef) -> bool:
+    """CSafeLoader/CLoader/etc. parse and compose via libyaml in C, so a
+    Python-level compose_node override on a subclass is never called -
+    composition never reaches the Python method, unlike the pure-Python
+    SafeLoader/Loader/FullLoader bases."""
+    return any(_name_of(base) in _C_LOADER_NAMES for base in class_node.bases)
 
 
 def _compose_node_enforces_alias_bound(method: ast.FunctionDef) -> bool:

@@ -115,3 +115,16 @@ def test_js_yaml_named_import_binding_is_flagged():
 def test_js_unrelated_module_named_yaml_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "js_unrelated_yaml_named_variable.js")
     assert findings == []
+
+
+def test_c_accelerated_loader_bypasses_compose_node_override_and_is_flagged():
+    # CSafeLoader/CLoader parse and compose via libyaml in C, so a Python
+    # compose_node override on a subclass is never actually called - it must
+    # still be flagged as unguarded.
+    findings = _run(_TESTDATA / "vulnerable" / "c_accelerated_compose_node_bypass.py")
+    assert len(findings) == 1
+
+
+def test_js_yaml_call_only_in_a_comment_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "js_yaml_call_only_in_comment.js")
+    assert findings == []
