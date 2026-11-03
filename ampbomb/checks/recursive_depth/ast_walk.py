@@ -61,6 +61,7 @@ class RecursiveCall:
     callee_display: str
     call_node: object
     function_node: object
+    callee_node: object
 
 
 def language_for(path: Path):
@@ -352,6 +353,7 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
                         callee_display=_display_name(functions[callee].class_name, functions[callee].name),
                         call_node=call_node,
                         function_node=caller,
+                        callee_node=callee,
                     )
                 )
     return recursive_calls
@@ -882,12 +884,39 @@ def _evaluate_condition(node, wraps_call: bool, negated: bool, source: bytes, le
     return results.pop()
 
 
+def _position_matches_callee_param(
+    function_node, callee_node, variable: str, source: bytes
+) -> bool:
+    """True if `variable`'s own parameter position in `function_node` is a
+    position the resolved callee also names `variable` at - i.e. this
+    argument slot's binding genuinely carries into the same-named
+    variable on the other side of the call, rather than some unrelated
+    parameter. Mutually recursive functions can order their parameters
+    differently: `a(n=0, other=0)` calling `b(n + 1, 0)` while
+    `b(other=0, n=0)` calls `a(0, n + 1)` advances "n" at position 0 by
+    each function's own naming, but position 0 binds to `b`'s `other` and
+    `a`'s `n` respectively - the two calls reset each other's actual `n`
+    to 0 every time despite each looking locally advanced. Self-recursion
+    (`callee_node` is the same node as `function_node`) always satisfies
+    this trivially, since a function's own position for its own parameter
+    is by definition that same parameter."""
+    params = _ordered_parameter_names(function_node, source)
+    if variable not in params:
+        return False
+    position = params.index(variable)
+    callee_params = _ordered_parameter_names(callee_node, source)
+    return position < len(callee_params) and callee_params[position] == variable
+
+
 def _call_argument_at_own_position(function_node, call_node, variable: str, source: bytes):
     """The argument node bound to `variable`'s own parameter position on
     `call_node`, or None if `variable` isn't a parameter of
     `function_node`, or the call doesn't pass that many arguments (in
     which case `variable`'s own default - unchanged from this
-    invocation's starting point - applies to the next one)."""
+    invocation's starting point - applies to the next one). Callers must
+    check `_position_matches_callee_param` themselves first - whether
+    "not passed" should be trusted or distrusted differs by caller, so
+    that isn't folded into this helper's own return value."""
     params = _ordered_parameter_names(function_node, source)
     if variable not in params:
         return None
@@ -899,7 +928,7 @@ def _call_argument_at_own_position(function_node, call_node, variable: str, sour
     return args[position]
 
 
-def _call_preserves_param(function_node, call_node, variable: str, source: bytes) -> bool:
+def _call_preserves_param(function_node, callee_node, call_node, variable: str, source: bytes) -> bool:
     """True if the recursive call passes `variable` straight through
     unchanged (or doesn't pass it at all, so its own default reapplies) -
     the two shapes that keep a parameterized bound fixed call over call.
@@ -908,13 +937,17 @@ def _call_preserves_param(function_node, call_node, variable: str, source: bytes
     1)` moves the bound right along with the counter, so the gap between
     them never closes despite `limit` having a statically known starting
     value."""
+    if not _position_matches_callee_param(function_node, callee_node, variable, source):
+        return False
     arg = _call_argument_at_own_position(function_node, call_node, variable, source)
     if arg is None:
         return True
     return arg.type == "identifier" and _text(arg, source) == variable
 
 
-def _call_resets_local_progress(function_node, call_node, variable: str, source: bytes) -> bool:
+def _call_resets_local_progress(
+    function_node, callee_node, call_node, variable: str, source: bytes
+) -> bool:
     """True if the recursive call passes something other than `variable`
     itself at `variable`'s own parameter position - meaning a local
     mutation to `variable` earlier in the function body
@@ -924,6 +957,8 @@ def _call_resets_local_progress(function_node, call_node, variable: str, source:
     `return f(0)` locally increments `n` but then always restarts the
     next call from a literal `0`, so the increment never accumulates and
     the recursion is genuinely unbounded."""
+    if not _position_matches_callee_param(function_node, callee_node, variable, source):
+        return True
     arg = _call_argument_at_own_position(function_node, call_node, variable, source)
     if arg is None:
         return False
@@ -931,7 +966,12 @@ def _call_resets_local_progress(function_node, call_node, variable: str, source:
 
 
 def evaluate_guard(
-    function_node, call_node, source: bytes, module_constants: set[str], param_defaults: dict[str, bool]
+    function_node,
+    callee_node,
+    call_node,
+    source: bytes,
+    module_constants: set[str],
+    param_defaults: dict[str, bool],
 ) -> str:
     """Overall verdict for whether `call_node`'s recursion is guarded:
     "confirmed", "found" (direction-correct but an unconfirmed bound), or
@@ -947,9 +987,9 @@ def evaluate_guard(
         incremented = any(
             (
                 has_increment_before(function_node, ident, call_node, source, delta)
-                and not _call_resets_local_progress(function_node, call_node, ident, source)
+                and not _call_resets_local_progress(function_node, callee_node, call_node, ident, source)
             )
-            or call_argument_increments(function_node, call_node, ident, source, delta)
+            or call_argument_increments(function_node, callee_node, call_node, ident, source, delta)
             for delta in expected_deltas
         )
         if not incremented:
@@ -959,7 +999,7 @@ def evaluate_guard(
             other_operand.type in _NUMBER_KINDS
             or (
                 param_defaults.get(other_name) is True
-                and _call_preserves_param(function_node, call_node, other_name, source)
+                and _call_preserves_param(function_node, callee_node, call_node, other_name, source)
             )
             or other_name in module_constants
         )
@@ -970,10 +1010,10 @@ def evaluate_guard(
                 has_increment_before(
                     function_node, ident, call_node, source, delta, require_unit_step=True
                 )
-                and not _call_resets_local_progress(function_node, call_node, ident, source)
+                and not _call_resets_local_progress(function_node, callee_node, call_node, ident, source)
             )
             or call_argument_increments(
-                function_node, call_node, ident, source, delta, require_unit_step=True
+                function_node, callee_node, call_node, ident, source, delta, require_unit_step=True
             )
             for delta in expected_deltas
         ):
@@ -1163,6 +1203,7 @@ def _is_on_guaranteed_path(node, path_blocks) -> bool:
 
 def call_argument_increments(
     function_node,
+    callee_node,
     call_node,
     variable: str,
     source: bytes,
@@ -1180,13 +1221,16 @@ def call_argument_increments(
     changes even though its name appears in that argument's text.
     `require_unit_step=True` additionally demands the step be exactly
     magnitude 1 (see `has_increment_before` for why that matters for an
-    exact-equality bound)."""
+    exact-equality bound). Also requires `_position_matches_callee_param`:
+    for mutual recursion, `variable`'s own position in `function_node`
+    might bind to an entirely different, differently-named parameter on
+    the resolved callee's side."""
+    if not _position_matches_callee_param(function_node, callee_node, variable, source):
+        return False
     args_node = call_node.child_by_field_name("arguments")
     if args_node is None:
         return False
     params = _ordered_parameter_names(function_node, source)
-    if variable not in params:
-        return False
     position = params.index(variable)
     args = args_node.named_children
     if position >= len(args):
@@ -1277,44 +1321,64 @@ def _emptiness_condition_for_param(node, param: str, source: bytes) -> bool:
 _SLICE_METHOD_NAMES = {"slice", "substring", "substr"}
 
 
-def call_shrinks_param(call_node, params: set[str], source: bytes) -> bool:
-    """True if some argument is a genuine size-reducing view of a guarded
-    param - a slice/subscript on it (`items[1:]`) or a slice-style method
-    call (`items.slice(1)`). Deliberately narrower than "the param name
-    appears in the argument text": `items + [1]` also contains `items` but
-    grows the value, and must not be mistaken for a shrink. A slice/method
-    call also has to actually narrow the value - `items[:]`, `.slice()`,
-    and `.slice(0)` are full copies, not shrinks, and must not count
-    either."""
+def call_shrinks_param(
+    function_node, callee_node, call_node, params: set[str], source: bytes
+) -> bool:
+    """True if the argument bound to one of `params`' own parameter
+    position - and only that position, checked against the resolved
+    callee's own naming via `_position_matches_callee_param` - is a
+    genuine size-reducing view of it: a slice/subscript (`items[1:]`) or a
+    slice-style method call (`items.slice(1)`). Scanning every argument
+    for the param's name anywhere in the call, regardless of position,
+    would credit `f(items, items[1:])` as shrinking `items` through its
+    *second* argument even though the first argument - the one that
+    actually binds to `items`' own position - passes the unshrunk value
+    straight through, so `items` itself never gets any smaller. A
+    slice/method call also has to actually narrow the value - `items[:]`,
+    `.slice()`, and `.slice(0)` are full copies, not shrinks, and must not
+    count either."""
     args_node = call_node.child_by_field_name("arguments")
     if args_node is None:
         return False
-    for arg in args_node.named_children:
-        if arg.type == "subscript":
-            value = arg.child_by_field_name("value")
-            index = arg.child_by_field_name("subscript")
-            if (
-                value is not None
-                and index is not None
-                and index.type == "slice"
-                and _text(value, source).strip() in params
-                and len(index.named_children) > 0
-            ):
-                return True
-        elif arg.type == "call_expression":
-            func = arg.child_by_field_name("function")
-            if func is None or func.type != "member_expression":
-                continue
-            obj = func.child_by_field_name("object")
-            prop = func.child_by_field_name("property")
-            if (
-                obj is not None
-                and prop is not None
-                and _text(obj, source).strip() in params
-                and _text(prop, source) in _SLICE_METHOD_NAMES
-                and _slice_call_narrows(arg, source)
-            ):
-                return True
+    args = args_node.named_children
+    ordered_params = _ordered_parameter_names(function_node, source)
+    for param in params:
+        if param not in ordered_params:
+            continue
+        position = ordered_params.index(param)
+        if position >= len(args):
+            continue
+        if not _position_matches_callee_param(function_node, callee_node, param, source):
+            continue
+        if _arg_is_shrink_of(args[position], param, source):
+            return True
+    return False
+
+
+def _arg_is_shrink_of(arg, param: str, source: bytes) -> bool:
+    if arg.type == "subscript":
+        value = arg.child_by_field_name("value")
+        index = arg.child_by_field_name("subscript")
+        return bool(
+            value is not None
+            and index is not None
+            and index.type == "slice"
+            and _text(value, source).strip() == param
+            and len(index.named_children) > 0
+        )
+    if arg.type == "call_expression":
+        func = arg.child_by_field_name("function")
+        if func is None or func.type != "member_expression":
+            return False
+        obj = func.child_by_field_name("object")
+        prop = func.child_by_field_name("property")
+        return bool(
+            obj is not None
+            and prop is not None
+            and _text(obj, source).strip() == param
+            and _text(prop, source) in _SLICE_METHOD_NAMES
+            and _slice_call_narrows(arg, source)
+        )
     return False
 
 

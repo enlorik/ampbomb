@@ -54,16 +54,21 @@ class RecursiveDepthCheck(Check):
 
 def _assess_guard(recursive_call, module_constants: set[str], source: bytes) -> str | None:
     function_node = recursive_call.function_node
+    callee_node = recursive_call.callee_node
     call_node = recursive_call.call_node
 
     param_defaults = ast_walk.parameter_names_with_numeric_defaults(function_node, source)
-    result = ast_walk.evaluate_guard(function_node, call_node, source, module_constants, param_defaults)
+    result = ast_walk.evaluate_guard(
+        function_node, callee_node, call_node, source, module_constants, param_defaults
+    )
 
     if result == "confirmed":
         return None
 
     base_case_params = ast_walk.base_case_guarded_params(function_node, call_node, source)
-    if base_case_params and ast_walk.call_shrinks_param(call_node, base_case_params, source):
+    if base_case_params and ast_walk.call_shrinks_param(
+        function_node, callee_node, call_node, base_case_params, source
+    ):
         return None
 
     if result == "found":

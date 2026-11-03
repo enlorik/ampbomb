@@ -562,6 +562,31 @@ def test_js_arrow_function_with_depth_guard_is_not_flagged():
     assert findings == []
 
 
+def test_shrink_argument_at_the_wrong_position_is_flagged():
+    # `if not items: return` / `return f(items, items[1:])` - the second
+    # argument shrinks, but `items` itself binds to the *first* argument,
+    # which passes the unshrunk value straight through. A shrinking
+    # argument only counts as the guarded param's own base case when it
+    # actually sits at that param's own position.
+    findings = _run(_TESTDATA / "vulnerable" / "shrink_argument_wrong_position.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_mutual_recursion_with_mismatched_param_order_is_flagged():
+    # `a(n=0, other=0)` calls `b(n + 1, 0)` while `b(other=0, n=0)` calls
+    # `a(0, n + 1)` - each function's own guard and "n + 1" argument look
+    # locally advanced, but position 0 binds to `b`'s `other` and `a`'s
+    # `n` respectively, so each call actually resets the *other*
+    # function's own `n` to 0 every time. Checking the argument at
+    # `n`'s own position in the caller isn't enough across mutually
+    # recursive functions with different parameter orders - it has to
+    # bind to the same name on the resolved callee's side too.
+    findings = _run(_TESTDATA / "vulnerable" / "mutual_recursion_mismatched_param_order.py")
+    assert len(findings) == 2
+    assert all(f.confidence == "high" for f in findings)
+
+
 def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
     # A guard condition built from ~1,100 chained `or`s nests the boolean
     # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were
