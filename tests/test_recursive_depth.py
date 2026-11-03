@@ -762,6 +762,16 @@ def test_module_constant_reassigned_non_numeric_is_flagged():
     assert findings[0].confidence == "low"
 
 
+def test_parameter_shadowing_a_function_name_is_not_a_self_call():
+    # `def f(f): return f()` - the bare name `f` inside the body refers to
+    # the parameter, which shadows the module-level function of the same
+    # name. The call resolves to whatever `f` is actually called with
+    # (`f(lambda: 1)` here), never back into this function itself, so
+    # this isn't recursive at all and must not be flagged.
+    findings = _run(_TESTDATA / "safe" / "shadowed_parameter_not_recursive.py")
+    assert findings == []
+
+
 def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
     # A guard condition built from ~1,100 chained `or`s nests the boolean
     # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were

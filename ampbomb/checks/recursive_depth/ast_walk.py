@@ -314,7 +314,7 @@ def _build_lookup_indices(functions: dict[object, FunctionInfo]):
     return locals_by_scope, methods_by_class
 
 
-def _resolve_bare_name(name: str, caller_node, locals_by_scope: dict):
+def _resolve_bare_name(name: str, caller_node, locals_by_scope: dict, source: bytes):
     """Resolve a bare call from the caller's own scope outward: the
     caller's own locals first (functions nested directly inside it, which
     is where a call from inside the caller to one of its own nested
@@ -322,23 +322,33 @@ def _resolve_bare_name(name: str, caller_node, locals_by_scope: dict):
     to module scope. This is what makes a nested helper's self-recursion -
     and a caller invoking its own nested helper - resolve correctly instead
     of colliding with an unrelated same-named function somewhere else in
-    the file."""
+    the file.
+
+    A parameter or local variable can shadow an enclosing function of the
+    same name (`def f(f): return f()` calls the parameter, not the
+    module-level `f`), and `locals_by_scope` only tracks function
+    definitions, so the outward walk would otherwise skip straight past
+    that shadow and wrongly resolve to the enclosing function. Once a
+    scope binds `name` as something other than a function, the walk stops
+    there instead of continuing outward."""
     scope = caller_node
     while True:
         bucket = locals_by_scope.get(scope)
         if bucket and name in bucket:
             return bucket[name]
+        if scope is not None and _is_locally_bound(scope, name, source):
+            return None
         if scope is None:
             return None
         scope = _enclosing_function(scope)
 
 
 def _resolve_callee_node(
-    func_node, caller_node, caller_class_node, locals_by_scope: dict, methods_by_class: dict
+    func_node, caller_node, caller_class_node, locals_by_scope: dict, methods_by_class: dict, source: bytes
 ):
     if func_node.type == "identifier":
         name = _text_of_identifier(func_node)
-        resolved = _resolve_bare_name(name, caller_node, locals_by_scope)
+        resolved = _resolve_bare_name(name, caller_node, locals_by_scope, source)
         if resolved is not None:
             return resolved
         # For calls made from inside a method without an explicit receiver
@@ -371,7 +381,7 @@ def _resolve_callee_node(
 
 
 def find_call_sites(
-    function_node, caller_class_node, locals_by_scope: dict, methods_by_class: dict
+    function_node, caller_class_node, locals_by_scope: dict, methods_by_class: dict, source: bytes
 ) -> list[tuple[object, object]]:
     body = function_node.child_by_field_name("body")
     if body is None:
@@ -384,14 +394,14 @@ def find_call_sites(
         if func is None:
             continue
         callee = _resolve_callee_node(
-            func, function_node, caller_class_node, locals_by_scope, methods_by_class
+            func, function_node, caller_class_node, locals_by_scope, methods_by_class, source
         )
         if callee is not None:
             results.append((callee, node))
     return results
 
 
-def find_recursion_cycles(root) -> list[RecursiveCall]:
+def find_recursion_cycles(root, source: bytes) -> list[RecursiveCall]:
     """Find every recursive call site (self-recursion and mutual recursion
     among 2+ functions). Uses Tarjan's SCC algorithm - O(V+E) - rather than
     enumerating every simple cycle, which is exponential on dense call
@@ -399,7 +409,7 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
     functions = find_function_defs(root)
     locals_by_scope, methods_by_class = _build_lookup_indices(functions)
     call_edges: dict[object, list[tuple[object, object]]] = {
-        node: find_call_sites(node, info.class_node, locals_by_scope, methods_by_class)
+        node: find_call_sites(node, info.class_node, locals_by_scope, methods_by_class, source)
         for node, info in functions.items()
     }
 

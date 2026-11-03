@@ -25,7 +25,7 @@ class RecursiveDepthCheck(Check):
         tree, source = parsed
         root = tree.root_node
 
-        recursive_calls = ast_walk.find_recursion_cycles(root)
+        recursive_calls = ast_walk.find_recursion_cycles(root, source)
         if not recursive_calls:
             return []
 
