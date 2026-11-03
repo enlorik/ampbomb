@@ -26,7 +26,7 @@ _PY_EXTRACTOR = re.compile(
 )
 _JS_REGEXP = re.compile(r'new\s+RegExp\s*\(\s*(["\'])(.+?)\1')
 _JS_LITERAL = re.compile(
-    r'(?:=|return|[(,\[!&|:])\s*\/([^/\n*\s][^/\n]{2,80}?)\/([gimsuy]{0,6})'
+    r'(?:=|return|[(,\[!&|:])\s*\/((?:\\.|[^/\n*\s])(?:\\.|[^/\n]){2,80}?)\/([gimsuy]{0,6})'
     r'(?=\s*[;),.\]|&?]|\s*$)'
 )
 _GO_EXTRACTOR = re.compile(
@@ -36,7 +36,7 @@ _GO_EXTRACTOR = re.compile(
 _RS_EXTRACTOR = re.compile(r'Regex\s*::\s*new\s*\(\s*(r)?(["\'])(.+?)\2')
 _RUBY_REGEXP_NEW = re.compile(r'Regexp\s*\.\s*new\s*\(\s*(["\'])(.+?)\1')
 _RUBY_LITERAL = re.compile(
-    r'(?:=~|!~|=|return|[(,\[!&|:])\s*\/([^/\n*\s][^/\n]{2,80}?)\/[imxo]{0,4}'
+    r'(?:=~|!~|=|return|[(,\[!&|:])\s*\/((?:\\.|[^/\n*\s])(?:\\.|[^/\n]){2,80}?)\/[imxo]{0,4}'
     r'(?=\s*[;),.\]|&?]|\s*$)'
 )
 _JAVA_EXTRACTOR = re.compile(r'Pattern\s*\.\s*compile\s*\(\s*(["\'])(.+?)\1')

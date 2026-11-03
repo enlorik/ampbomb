@@ -81,6 +81,28 @@ def test_js_regex_literal_flags_are_captured(tmp_path):
     assert any(p.pattern == "^(a|A)+$" and p.flags == "i" for p in extracted)
 
 
+def test_js_regex_literal_with_escaped_delimiter_is_extracted(tmp_path):
+    # `\/` inside a JS regex literal is an escaped delimiter, not the end of
+    # the literal - treating it as the closing slash truncates the pattern
+    # and can hide a real vulnerability that only shows up with the full
+    # expression (e.g. the trailing `$` is dropped entirely).
+    content = "const pattern = /^(a+)+\\/$/;\n"
+    file_path = _write(tmp_path, "validator.js", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert r"^(a+)+\/$" in patterns
+
+
+def test_ruby_literal_with_escaped_delimiter_is_extracted(tmp_path):
+    content = "value =~ /^(a+)+\\/$/\n"
+    file_path = _write(tmp_path, "validator.rb", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert r"^(a+)+\/$" in patterns
+
+
 def test_go_quoted_string_pattern_is_extracted(tmp_path):
     # Non-backtick Go strings use the same backslash-escaping rules as
     # Java/JS strings, and previously tripped a backreference bug that kept
