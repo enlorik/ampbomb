@@ -31,9 +31,20 @@ class RecursiveDepthCheck(Check):
 
         module_constants = ast_walk.module_level_numeric_constants(root, source)
 
+        assessments = [_assess_guard(rc, module_constants, source) for rc in recursive_calls]
+        conflicting = _conflicting_directions(recursive_calls, assessments)
+
         findings = []
-        for recursive_call in recursive_calls:
-            confidence = _assess_guard(recursive_call, module_constants, source)
+        for recursive_call, (confidence, confirmed_uses) in zip(recursive_calls, assessments):
+            if confidence is None and any(
+                (recursive_call.scc_id, ident) in conflicting for ident, _ in confirmed_uses
+            ):
+                # This call's guard was individually confirmed, but some
+                # other call in the same mutual-recursion cycle relied on
+                # the *opposite* direction for the same name - see
+                # `_conflicting_directions` - so the two confirmations
+                # contradict each other and neither one is real.
+                confidence = "high"
             if confidence is None:
                 continue
             findings.append(
@@ -52,25 +63,45 @@ class RecursiveDepthCheck(Check):
         return findings
 
 
-def _assess_guard(recursive_call, module_constants: set[str], source: bytes) -> str | None:
+def _assess_guard(
+    recursive_call, module_constants: set[str], source: bytes
+) -> tuple[str | None, list[tuple[str, str]]]:
     function_node = recursive_call.function_node
     callee_node = recursive_call.callee_node
     call_node = recursive_call.call_node
 
     param_defaults = ast_walk.parameter_names_with_numeric_defaults(function_node, source)
-    result = ast_walk.evaluate_guard(
+    result, confirmed_uses = ast_walk.evaluate_guard(
         function_node, callee_node, call_node, source, module_constants, param_defaults
     )
 
     if result == "confirmed":
-        return None
+        return None, confirmed_uses
 
     base_case_params = ast_walk.base_case_guarded_params(function_node, call_node, source)
     if base_case_params and ast_walk.call_shrinks_param(
         function_node, callee_node, call_node, base_case_params, source
     ):
-        return None
+        return None, []
 
     if result == "found":
-        return "low"
-    return "high"
+        return "low", []
+    return "high", []
+
+
+def _conflicting_directions(recursive_calls, assessments) -> set[tuple[int, str]]:
+    """(scc_id, ident) pairs where a "confirmed" call elsewhere in the same
+    mutual-recursion cycle relied on the *opposite* direction for the same
+    name. Analyzing each call edge independently misses this: `a(n=0)`
+    guarding `n >= 10` and calling `b(n + 1)`, while `b(n=0)` guards
+    `n <= 0` and calls `a(n - 1)`, has every individual edge look
+    confirmed (each advances its own guard's own `n` the right way for
+    *that* guard), but the two directions cancel out and `a`/`b` oscillate
+    forever rather than ever reaching either bound."""
+    directions_seen: dict[tuple[int, str], set[str]] = {}
+    for recursive_call, (confidence, confirmed_uses) in zip(recursive_calls, assessments):
+        if confidence is not None:
+            continue
+        for ident, delta in confirmed_uses:
+            directions_seen.setdefault((recursive_call.scc_id, ident), set()).add(delta)
+    return {key for key, deltas in directions_seen.items() if len(deltas) > 1}

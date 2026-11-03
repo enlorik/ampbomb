@@ -587,6 +587,42 @@ def test_mutual_recursion_with_mismatched_param_order_is_flagged():
     assert all(f.confidence == "high" for f in findings)
 
 
+def test_shadowed_module_constant_is_flagged_low_confidence():
+    # Module-level `LIMIT = 10`, but the function does `LIMIT = n + 10`
+    # before `if n >= LIMIT: return` - its own local `LIMIT` shadows the
+    # module constant and recomputes every call, so the "bound" always
+    # sits 10 past `n` and the guard never fires. Name membership in the
+    # module-constants set alone isn't enough; a local rebinding of the
+    # same name has to be excluded.
+    findings = _run(_TESTDATA / "vulnerable" / "shadowed_module_constant.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "low"
+
+
+def test_increment_overwritten_by_a_later_reset_is_flagged():
+    # `if n >= 10: return` / `n += 1` / `n = 0` / `return f(n)` has a real
+    # increment, but a later plain reset undoes it before the call ever
+    # sees it - only the LAST guaranteed-path write to `n` before the call
+    # should count, not just the first qualifying one found anywhere
+    # earlier in the function.
+    findings = _run(_TESTDATA / "vulnerable" / "increment_overwritten_before_call.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_mutual_recursion_with_oscillating_direction_is_flagged():
+    # `a(n=5)` guards `n >= 10` and calls `b(n + 1)`, while `b(n=5)`
+    # guards `n <= 0` and calls `a(n - 1)` - each edge looks confirmed in
+    # isolation (each advances `n` the right way for *its own* guard), but
+    # the two directions cancel out: `a(5) -> b(6) -> a(5) -> ...`
+    # oscillates forever without ever reaching either bound. Confirming
+    # every edge of a cycle independently misses that the cycle as a
+    # whole never makes real progress.
+    findings = _run(_TESTDATA / "vulnerable" / "mutual_recursion_oscillating_direction.py")
+    assert len(findings) == 2
+    assert all(f.confidence == "high" for f in findings)
+
+
 def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
     # A guard condition built from ~1,100 chained `or`s nests the boolean
     # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were

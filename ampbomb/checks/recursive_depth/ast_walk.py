@@ -62,6 +62,7 @@ class RecursiveCall:
     call_node: object
     function_node: object
     callee_node: object
+    scc_id: int
 
 
 def language_for(path: Path):
@@ -354,6 +355,7 @@ def find_recursion_cycles(root) -> list[RecursiveCall]:
                         call_node=call_node,
                         function_node=caller,
                         callee_node=callee,
+                        scc_id=scc_id[caller],
                     )
                 )
     return recursive_calls
@@ -965,6 +967,32 @@ def _call_resets_local_progress(
     return not (arg.type == "identifier" and _text(arg, source) == variable)
 
 
+def _is_locally_bound(function_node, name: str, source: bytes) -> bool:
+    """True if `name` is one of `function_node`'s own parameters, or is
+    assigned anywhere within this function's own scope - meaning a
+    module-level numeric constant of the same name is shadowed here and
+    must not be trusted as a fixed bound. `LIMIT = 10` at module level
+    with a function that does `LIMIT = n + 10` then `if n >= LIMIT:
+    return` recomputes its own local `LIMIT` every call, so membership in
+    the module-constants set alone would wrongly confirm a bound that
+    actually moves right along with `n`."""
+    if name in _ordered_parameter_names(function_node, source):
+        return True
+    body = function_node.child_by_field_name("body")
+    if body is None:
+        return False
+    for node in _walk_own_scope(body):
+        if node.type in _ASSIGN_KINDS or node.type in _AUGASSIGN_KINDS:
+            left = node.child_by_field_name("left")
+            if left is not None and _text(left, source) == name:
+                return True
+        elif node.type in _DECLARATOR_KINDS:
+            name_node = node.child_by_field_name("name")
+            if name_node is not None and _text(name_node, source) == name:
+                return True
+    return False
+
+
 def evaluate_guard(
     function_node,
     callee_node,
@@ -972,27 +1000,35 @@ def evaluate_guard(
     source: bytes,
     module_constants: set[str],
     param_defaults: dict[str, bool],
-) -> str:
+) -> tuple[str, list[tuple[str, str]]]:
     """Overall verdict for whether `call_node`'s recursion is guarded:
     "confirmed", "found" (direction-correct but an unconfirmed bound), or
-    "invalid" (no guard site protects this call at all). Different
+    "invalid" (no guard site protects this call at all) - plus the list of
+    (ident, direction) pairs whose confirmation contributed to a
+    "confirmed" verdict, so a caller can later check whether some *other*
+    call in the same mutual-recursion cycle relied on the opposite
+    direction for the same name (which would mean the two calls
+    contradict each other and neither is really confirmed - see
+    `_assess_guard`/`_conflicting_directions` in check.py). Different
     if-statements are independent alternatives - any single site that by
     itself confirms termination is enough, regardless of what any other
     site found."""
+    confirmed_uses: list[tuple[str, str]] = []
 
     def leaf_fn(ident, other_operand, operator, wraps_call):
         expected_deltas = required_delta_for_termination(operator, wraps_call)
         if expected_deltas is None:
             return "invalid"
-        incremented = any(
-            (
+        matched_delta = None
+        for delta in expected_deltas:
+            satisfied = (
                 has_increment_before(function_node, ident, call_node, source, delta)
                 and not _call_resets_local_progress(function_node, callee_node, call_node, ident, source)
-            )
-            or call_argument_increments(function_node, callee_node, call_node, ident, source, delta)
-            for delta in expected_deltas
-        )
-        if not incremented:
+            ) or call_argument_increments(function_node, callee_node, call_node, ident, source, delta)
+            if satisfied:
+                matched_delta = delta
+                break
+        if matched_delta is None:
             return "invalid"
         other_name = other_operand.text.decode() if other_operand.text else ""
         bound_confirmed = (
@@ -1001,21 +1037,29 @@ def evaluate_guard(
                 param_defaults.get(other_name) is True
                 and _call_preserves_param(function_node, callee_node, call_node, other_name, source)
             )
-            or other_name in module_constants
+            or (
+                other_name in module_constants
+                and not _is_locally_bound(function_node, other_name, source)
+            )
         )
         if not bound_confirmed:
             return "found"
-        if operator in _EQUALITY_OPERATORS and not any(
+        if operator in _EQUALITY_OPERATORS and not (
             (
                 has_increment_before(
-                    function_node, ident, call_node, source, delta, require_unit_step=True
+                    function_node, ident, call_node, source, matched_delta, require_unit_step=True
                 )
                 and not _call_resets_local_progress(function_node, callee_node, call_node, ident, source)
             )
             or call_argument_increments(
-                function_node, callee_node, call_node, ident, source, delta, require_unit_step=True
+                function_node,
+                callee_node,
+                call_node,
+                ident,
+                source,
+                matched_delta,
+                require_unit_step=True,
             )
-            for delta in expected_deltas
         ):
             # An exact-equality bound needs every step to land precisely on
             # it - a confirmed non-unit step (`n += 2` toward `n == 3`) can
@@ -1023,6 +1067,7 @@ def evaluate_guard(
             # ever "found" (direction-correct, unconfirmed), never
             # "confirmed".
             return "found"
+        confirmed_uses.append((ident, matched_delta))
         return "confirmed"
 
     best = "invalid"
@@ -1031,7 +1076,7 @@ def evaluate_guard(
         best = _better_result(best, result)
         if best == "confirmed":
             break
-    return best
+    return best, confirmed_uses
 
 
 _ALL_OPERATORS = (
@@ -1108,6 +1153,47 @@ def _binary_step_matches_delta(binary_node, source: bytes, expected_delta: str) 
     return value is not None and value > 0
 
 
+def _writes_to(node, variable: str, source: bytes) -> bool:
+    """True if `node` assigns to `variable` at all - regardless of
+    whether the new value is itself a qualifying step - so a later plain
+    reset can be recognized as overwriting an earlier real increment."""
+    if node.type == "update_expression":
+        argument = node.child_by_field_name("argument")
+        return argument is not None and _text(argument, source) == variable
+    if node.type in _AUGASSIGN_KINDS or node.type in _ASSIGN_KINDS:
+        left = node.child_by_field_name("left")
+        return left is not None and _text(left, source) == variable
+    return False
+
+
+def _write_matches_delta(
+    node, variable: str, source: bytes, expected_delta: str, require_unit_step: bool
+) -> bool:
+    """True if `node` - already confirmed by `_writes_to` to assign to
+    `variable` - is itself a genuine step of `expected_delta`'s direction
+    (and, if `require_unit_step`, exactly magnitude 1)."""
+    if node.type == "update_expression":
+        op = _operator_token(node)
+        return _UPDATE_EXPRESSION_DELTA.get(op) == expected_delta
+    if node.type in _AUGASSIGN_KINDS:
+        right = node.child_by_field_name("right")
+        op = _operator_token(node)
+        return _AUGASSIGN_DELTA.get(op) == expected_delta and (
+            not require_unit_step or _numeric_literal_value(right, source) == 1
+        )
+    if node.type in _ASSIGN_KINDS:
+        right = node.child_by_field_name("right")
+        if right is None or right.type not in _BINARY_KINDS:
+            return False
+        if not _binary_step_matches_delta(right, source, expected_delta):
+            return False
+        right_left, right_right = _left_right(right)
+        return right_left is not None and _text(right_left, source) == variable and (
+            not require_unit_step or _numeric_literal_value(right_right, source) == 1
+        )
+    return False
+
+
 def has_increment_before(
     function_node,
     variable: str,
@@ -1129,56 +1215,32 @@ def has_increment_before(
     exactly magnitude 1 - needed for an exact-equality bound (`n == 3`),
     where `n += 2` can jump clean over the target and never land on it,
     unlike an inequality threshold which only needs eventual crossing
-    regardless of step size. `++`/`--` are always unit steps."""
+    regardless of step size. `++`/`--` are always unit steps.
+
+    Looks at the LAST guaranteed-path write to `variable` before the
+    call, not just whether any qualifying one exists anywhere earlier:
+    `if n >= 10: return` / `n += 1` / `n = 0` / `return f(n)` has a real
+    increment, but a later plain reset undoes it before the call is ever
+    reached, so `n` never actually accumulates."""
     body = function_node.child_by_field_name("body")
     if body is None:
         return False
     before_byte = call_node.start_byte
     path_blocks = list(_blocks_on_path_to_call(call_node, body))
+    found_any_write = False
+    last_write_matches = False
     for node in _walk_own_scope(body):
         if node.start_byte >= before_byte:
             continue
-        moved_variable = None
-        if node.type == "update_expression":
-            argument = node.child_by_field_name("argument")
-            op = _operator_token(node)
-            if (
-                argument is not None
-                and _text(argument, source) == variable
-                and _UPDATE_EXPRESSION_DELTA.get(op) == expected_delta
-            ):
-                moved_variable = variable
-        elif node.type in _AUGASSIGN_KINDS:
-            left = node.child_by_field_name("left")
-            right = node.child_by_field_name("right")
-            op = _operator_token(node)
-            if (
-                left is not None
-                and _text(left, source) == variable
-                and _AUGASSIGN_DELTA.get(op) == expected_delta
-                and (not require_unit_step or _numeric_literal_value(right, source) == 1)
-            ):
-                moved_variable = variable
-        elif node.type in _ASSIGN_KINDS:
-            left = node.child_by_field_name("left")
-            right = node.child_by_field_name("right")
-            if (
-                left is not None
-                and right is not None
-                and _text(left, source) == variable
-                and right.type in _BINARY_KINDS
-                and _binary_step_matches_delta(right, source, expected_delta)
-            ):
-                right_left, right_right = _left_right(right)
-                if (
-                    right_left is not None
-                    and _text(right_left, source) == variable
-                    and (not require_unit_step or _numeric_literal_value(right_right, source) == 1)
-                ):
-                    moved_variable = variable
-        if moved_variable is not None and _is_on_guaranteed_path(node, path_blocks):
-            return True
-    return False
+        if not _writes_to(node, variable, source):
+            continue
+        if not _is_on_guaranteed_path(node, path_blocks):
+            continue
+        found_any_write = True
+        last_write_matches = _write_matches_delta(
+            node, variable, source, expected_delta, require_unit_step
+        )
+    return found_any_write and last_write_matches
 
 
 _STATEMENT_WRAPPER_KINDS = {"expression_statement"}
