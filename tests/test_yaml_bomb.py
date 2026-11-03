@@ -313,3 +313,23 @@ def test_method_does_not_see_class_body_import_is_not_flagged():
 def test_js_function_parameter_shadows_module_binding_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "js_parameter_shadows_module_binding.js")
     assert findings == []
+
+
+def test_for_loop_variable_shadows_import_is_not_flagged():
+    # A compound statement's nested body must be resolved against bindings
+    # *after* the statement's own effect (the loop target here) is
+    # applied, not the bindings from before it.
+    findings = _run(_TESTDATA / "safe" / "for_loop_variable_shadows_import.py")
+    assert findings == []
+
+
+def test_if_body_call_is_not_double_counted():
+    # A compound statement's header and its nested body must each be
+    # visited exactly once, not twice via two separate traversal paths.
+    findings = _run(_TESTDATA / "vulnerable" / "if_body_call_is_not_double_counted.py")
+    assert len(findings) == 1
+
+
+def test_with_statement_variable_shadows_import_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "with_statement_variable_shadows_import.py")
+    assert findings == []

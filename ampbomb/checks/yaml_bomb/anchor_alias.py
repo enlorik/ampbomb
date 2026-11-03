@@ -466,6 +466,10 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
             stmt.target, ast.Name
         ):
             bindings[stmt.target.id] = "other"
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if isinstance(item.optional_vars, ast.Name):
+                    bindings[item.optional_vars.id] = "other"
 
     def visit_body(stmts: list[ast.stmt], bindings: dict[str, str]) -> None:
         """Process a flat statement list in order: a call is resolved
@@ -482,8 +486,20 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
             if isinstance(stmt, ast.ClassDef):
                 visit_class(stmt, bindings)
                 continue
-            for child in ast.iter_child_nodes(stmt):
-                visit_expr(child, bindings)
+            # Only visit this statement's own header expression(s) here -
+            # a compound statement's nested body belongs to
+            # _nested_statement_lists below, which must see this
+            # statement's binding effect (e.g. a for-loop's own target)
+            # applied first. Visiting the whole subtree via
+            # iter_child_nodes would both double-count findings in the
+            # body and resolve names there against the wrong bindings.
+            headers = _header_expressions(stmt)
+            if headers is None:
+                for child in ast.iter_child_nodes(stmt):
+                    visit_expr(child, bindings)
+            else:
+                for expr in headers:
+                    visit_expr(expr, bindings)
             apply_binding_effect(stmt, bindings)
             for nested_body in _nested_statement_lists(stmt):
                 visit_body(nested_body, bindings)
@@ -530,8 +546,13 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
             if isinstance(stmt, ast.ClassDef):
                 visit_class(stmt, enclosing_bindings)
                 continue
-            for child in ast.iter_child_nodes(stmt):
-                visit_expr(child, class_bindings)
+            headers = _header_expressions(stmt)
+            if headers is None:
+                for child in ast.iter_child_nodes(stmt):
+                    visit_expr(child, class_bindings)
+            else:
+                for expr in headers:
+                    visit_expr(expr, class_bindings)
             apply_binding_effect(stmt, class_bindings)
             for nested_body in _nested_statement_lists(stmt):
                 visit_body(nested_body, class_bindings)
@@ -551,6 +572,25 @@ def _nested_statement_lists(stmt: ast.AST) -> list[list[ast.stmt]]:
     if isinstance(stmt, ast.Try):
         return [stmt.body, stmt.orelse, stmt.finalbody] + [h.body for h in stmt.handlers]
     return []
+
+
+def _header_expressions(stmt: ast.AST) -> list[ast.AST] | None:
+    """The expression(s) evaluated as part of a compound statement's own
+    header - before its nested body runs and before its binding effect
+    (e.g. a for-loop's target) applies. Returns None for a statement with
+    no nested body of its own, meaning every child should be visited as
+    a plain expression."""
+    if isinstance(stmt, ast.If):
+        return [stmt.test]
+    if isinstance(stmt, (ast.For, ast.AsyncFor)):
+        return [stmt.iter]
+    if isinstance(stmt, ast.While):
+        return [stmt.test]
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return [item.context_expr for item in stmt.items]
+    if isinstance(stmt, ast.Try):
+        return [h.type for h in stmt.handlers if h.type is not None]
+    return None
 
 
 def _guarded_loader_class_names(tree: ast.AST) -> set[str]:
