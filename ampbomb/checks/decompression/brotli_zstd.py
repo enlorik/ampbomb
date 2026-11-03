@@ -174,18 +174,21 @@ def _accumulated_size_vars(loop: ast.AST) -> set[str]:
     """Local variables incremented by a `len(...)` call inside the loop."""
     names: set[str] = set()
     for node in ast.walk(loop):
-        if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            if _contains_len_call(node.value):
-                names.add(node.target.id)
+        if (
+            isinstance(node, ast.AugAssign)
+            and isinstance(node.target, ast.Name)
+            and _contains_len_call(node.value)
+        ):
+            names.add(node.target.id)
         elif (
             isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
             and isinstance(node.value, ast.BinOp)
             and isinstance(node.value.op, ast.Add)
+            and _contains_len_call(node.value)
         ):
-            if _contains_len_call(node.value):
-                names.add(node.targets[0].id)
+            names.add(node.targets[0].id)
     return names
 
 
