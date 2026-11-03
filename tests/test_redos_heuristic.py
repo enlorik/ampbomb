@@ -37,3 +37,18 @@ def test_adjacent_quantified_atoms_without_a_group_are_suspicious():
 
 def test_single_quantified_atom_is_not_suspicious():
     assert not is_suspicious("a+")
+
+
+def test_closing_bracket_inside_character_class_does_not_break_group_tracking():
+    # The `)` inside `[a)]` is a literal character, not a group delimiter -
+    # treating it as one pops the real group too early and the actual
+    # closing paren (and its +) never gets matched up with the opening one.
+    assert is_suspicious("^([a)]+)+$")
+
+
+def test_escaped_paren_does_not_break_group_tracking():
+    # The escaped `)` here is a literal character inside the group, not its
+    # closing delimiter - treating it as structural closes the group one
+    # character early, so the quantifier right after the real `)` (the one
+    # that actually repeats the group) never gets matched up with it.
+    assert is_suspicious(r"^(a\)+)+$")

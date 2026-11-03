@@ -28,6 +28,33 @@ _ADJACENT_REPEATS_RE = re.compile(
 )
 
 
+def _structural_parens(pattern: str):
+    # Yield the index of every `(` and `)` that's actually a group
+    # delimiter - skipping escaped characters (\() and character-class
+    # contents ([a)]), where a parenthesis is just a literal character, not
+    # structure.
+    i = 0
+    n = len(pattern)
+    while i < n:
+        char = pattern[i]
+        if char == '\\':
+            i += 2
+            continue
+        if char == '[':
+            j = i + 1
+            if j < n and pattern[j] == '^':
+                j += 1
+            if j < n and pattern[j] == ']':
+                j += 1
+            while j < n and pattern[j] != ']':
+                j += 2 if pattern[j] == '\\' else 1
+            i = j + 1
+            continue
+        if char in '()':
+            yield i, char
+        i += 1
+
+
 def _has_suspicious_group(pattern: str) -> bool:
     # A group that can itself backtrack ambiguously (via a nested quantifier
     # or alternation) and is then repeated is the classic catastrophic-
@@ -36,7 +63,7 @@ def _has_suspicious_group(pattern: str) -> bool:
     # balanced-paren stack (instead of a `[^)]*` regex fragment) means an
     # inner group's closing paren doesn't prematurely end the search.
     starts = []
-    for i, char in enumerate(pattern):
+    for i, char in _structural_parens(pattern):
         if char == '(':
             starts.append(i)
         elif char == ')':
