@@ -37,6 +37,7 @@ class RedosCheck(Check):
                     extracted.pattern,
                     anchor=not extracted.unanchored_search,
                     flags=extracted.flags,
+                    full_match=extracted.full_match,
                 )
             except automata.AutomataUnavailable:
                 result = timing.check_pattern(extracted.pattern, flags=extracted.flags)

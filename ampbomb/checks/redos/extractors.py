@@ -60,51 +60,54 @@ class ExtractedPattern:
     language: str
     flags: str = ""
     unanchored_search: bool = False
+    full_match: bool = False
 
 
-def extract_from_line(line: str, lang: str) -> list[tuple[str, str, bool]]:
-    patterns: list[tuple[str, str, bool]] = []
+def extract_from_line(line: str, lang: str) -> list[tuple[str, str, bool, bool]]:
+    patterns: list[tuple[str, str, bool, bool]] = []
     if lang == "python":
         for m in _PY_EXTRACTOR.finditer(line):
             method, raw_flag, _quote, body = m.groups()
             p = body if raw_flag else _unescape_backslashes(body)
             if p and len(p) >= 3:
-                patterns.append((p, "", method in _PY_UNANCHORED_METHODS))
+                patterns.append(
+                    (p, "", method in _PY_UNANCHORED_METHODS, method == "fullmatch")
+                )
     elif lang == "js":
         for m in _JS_REGEXP.finditer(line):
             p = _unescape_backslashes(m.group(2))
             if p and len(p) >= 3:
-                patterns.append((p, "", False))
+                patterns.append((p, "", False, False))
         for m in _JS_LITERAL.finditer(line):
             p, flags = m.group(1), m.group(2)
             if p and len(p) >= 3:
-                patterns.append((p, flags, False))
+                patterns.append((p, flags, False, False))
     elif lang == "go":
         for m in _GO_EXTRACTOR.finditer(line):
             raw_body, quoted_body = m.group(1), m.group(3)
             p = raw_body if raw_body is not None else _unescape_backslashes(quoted_body)
             if p and len(p) >= 3:
-                patterns.append((p, "", False))
+                patterns.append((p, "", False, False))
     elif lang == "rust":
         for m in _RS_EXTRACTOR.finditer(line):
             raw_flag, _quote, body = m.groups()
             p = body if raw_flag else _unescape_backslashes(body)
             if p and len(p) >= 3:
-                patterns.append((p, "", False))
+                patterns.append((p, "", False, False))
     elif lang == "ruby":
         for m in _RUBY_REGEXP_NEW.finditer(line):
             p = _unescape_backslashes(m.group(2))
             if p and len(p) >= 3:
-                patterns.append((p, "", False))
+                patterns.append((p, "", False, False))
         for m in _RUBY_LITERAL.finditer(line):
             p = m.group(1)
             if p and len(p) >= 3:
-                patterns.append((p, "", False))
+                patterns.append((p, "", False, False))
     elif lang == "java":
         for m in _JAVA_EXTRACTOR.finditer(line):
             p = _unescape_backslashes(m.group(2))
             if p and len(p) >= 3:
-                patterns.append((p, "", False))
+                patterns.append((p, "", False, False))
     return patterns
 
 
@@ -119,7 +122,7 @@ def extract_from_file(file_path: Path) -> list[ExtractedPattern]:
 
     extracted = []
     for lineno, line in enumerate(text.splitlines(), 1):
-        for pattern, flags, unanchored_search in extract_from_line(line, lang):
+        for pattern, flags, unanchored_search, full_match in extract_from_line(line, lang):
             extracted.append(
                 ExtractedPattern(
                     file_path=str(file_path),
@@ -128,6 +131,7 @@ def extract_from_file(file_path: Path) -> list[ExtractedPattern]:
                     language=lang,
                     flags=flags,
                     unanchored_search=unanchored_search,
+                    full_match=full_match,
                 )
             )
     return extracted

@@ -53,6 +53,20 @@ def test_disjoint_separator_pattern_passes_heuristic_but_is_not_flagged(pattern)
     assert result.attack_string is None
 
 
+def test_full_match_pattern_is_flagged_even_though_prefix_match_looks_safe():
+    # Anchoring at ^ alone (the re.match default) lets redos-detector treat
+    # anything after the pattern as optional trailing input, which reads as
+    # safe since a prefix match can always just stop early. re.fullmatch
+    # requires the entire string to match, though, and confirmed directly:
+    # re.fullmatch(r"(a+)+", "a"*30 + "!") actually times out.
+    prefix_only = automata.check_pattern(r"(a+)+", full_match=False)
+    assert prefix_only.vulnerable is False
+
+    full_match = automata.check_pattern(r"(a+)+", full_match=True)
+    assert full_match.vulnerable is True
+    assert full_match.attack_string
+
+
 def test_unanchored_search_pattern_is_flagged_despite_disjoint_separator():
     # ([^,]+,)+ is safe when anchored (above), but re.search lets the engine
     # retry the match starting at every position in the string, and that
@@ -62,6 +76,18 @@ def test_unanchored_search_pattern_is_flagged_despite_disjoint_separator():
     # anchor=False tells the detector to score the real unanchored-search
     # behavior instead of hiding it behind our usual `^` anchoring.
     result = automata.check_pattern(r"([^,]+,)+", anchor=False)
+
+    assert result.vulnerable is True
+    assert result.attack_string
+
+
+def test_large_trail_dump_does_not_truncate_and_fall_back_to_timing():
+    # ^(x|xx)+$ produces a large enough trail dump that piping stdout through
+    # capture_output used to truncate the JSON before Node's process.exit()
+    # let it flush, silently falling back to timing.py - whose fixed a/ab
+    # alphabet never matches "x" at all, so it reported this as safe. The
+    # real detector must get a chance to answer directly instead.
+    result = automata.check_pattern(r"(x|xx)+$")
 
     assert result.vulnerable is True
     assert result.attack_string

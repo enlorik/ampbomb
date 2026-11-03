@@ -122,3 +122,29 @@ def test_python_match_call_is_not_marked_unanchored(tmp_path):
     assert any(
         p.pattern == "([^,]+,)+" and not p.unanchored_search for p in extracted
     )
+
+
+def test_python_fullmatch_call_is_marked_full_match(tmp_path):
+    content = (
+        "import re\n\n"
+        "def is_valid(value):\n"
+        '    return re.fullmatch(r"(a+)+", value) is not None\n'
+    )
+    file_path = _write(tmp_path, "validator.py", content)
+
+    extracted = extract_from_file(file_path)
+
+    assert any(p.pattern == "(a+)+" and p.full_match for p in extracted)
+
+
+def test_python_match_call_is_not_marked_full_match(tmp_path):
+    content = (
+        "import re\n\n"
+        "def is_valid(value):\n"
+        '    return re.match(r"(a+)+", value) is not None\n'
+    )
+    file_path = _write(tmp_path, "validator.py", content)
+
+    extracted = extract_from_file(file_path)
+
+    assert any(p.pattern == "(a+)+" and not p.full_match for p in extracted)

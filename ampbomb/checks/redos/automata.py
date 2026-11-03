@@ -3,6 +3,7 @@ import re
 import shutil
 import string
 import subprocess
+import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,6 +81,7 @@ def check_pattern(
     timeout: float = DEFAULT_TIMEOUT,
     anchor: bool = True,
     flags: str = "",
+    full_match: bool = False,
 ) -> AutomataResult:
     node = shutil.which("node")
     if not node:
@@ -100,23 +102,43 @@ def check_pattern(
     # the any-position retry is real behavior, not a modeling artifact) pass
     # anchor=False to preserve that.
     target = pattern
-    if anchor and not pattern.startswith("^"):
+    if full_match:
+        # re.fullmatch requires the *entire* input to match, not just a
+        # prefix - anchoring at ^ alone (like plain re.match) still lets
+        # redos-detector treat anything after the pattern as optional
+        # trailing input, which can hide a real vulnerability that only
+        # shows up once the end of the string is actually pinned down too.
+        target = f"^(?:{pattern})$"
+    elif anchor and not pattern.startswith("^"):
         target = f"^(?:{pattern})"
 
     cli_args = [_FLAG_TO_CLI_ARG[f] for f in flags if f in _FLAG_TO_CLI_ARG]
 
+    # redos-detector's CLI calls process.exit() right after printing its
+    # result, and Node's stdout is a non-blocking async stream when it's a
+    # pipe - exit() doesn't wait for pending writes to flush, so a large
+    # trail dump can get truncated before it ever reaches us (confirmed:
+    # ^(x|xx)+$ reliably truncates through capture_output's pipe). Writing
+    # to a regular file instead sidesteps the race entirely, since file
+    # writes on that fd are synchronous.
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as out_file:
+        out_path = Path(out_file.name)
     try:
-        proc = subprocess.run(
-            [node, str(_VENDOR_BIN), "check", "--json", *cli_args, target],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        with out_path.open("wb") as out_handle:
+            subprocess.run(
+                [node, str(_VENDOR_BIN), "check", "--json", *cli_args, target],
+                stdout=out_handle,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+                check=False,
+            )
+        stdout = out_path.read_text(errors="replace")
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise AutomataUnavailable(f"failed to invoke redos-detector: {exc}") from exc
+    finally:
+        out_path.unlink(missing_ok=True)
 
-    stdout = proc.stdout.strip()
+    stdout = stdout.strip()
     if not stdout:
         # Most likely the pattern itself is invalid regex syntax and
         # redos-detector couldn't parse it at all. timing.py's re.compile()
