@@ -77,7 +77,7 @@ def parse_file(path: Path):
     parser = tree_sitter.Parser(language)
     try:
         tree = parser.parse(source)
-    except Exception:
+    except Exception:  # noqa
         return None
     return tree, source
 
