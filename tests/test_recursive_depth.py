@@ -740,6 +740,28 @@ def test_named_function_expression_outer_binding_call_is_flagged():
     assert findings[0].confidence == "high"
 
 
+def test_named_function_expression_internal_name_self_call_is_flagged():
+    # An unrelated module-level `function inner() {}` already owns the
+    # bare name `inner` at module scope. `const outer = function inner()
+    # { return inner(); };` self-calls using that same internal name, but
+    # the reference has to resolve to the expression's own body - not to
+    # the unrelated module-level declaration that happens to share its
+    # name - or the real unbounded recursion here goes undetected.
+    findings = _run(_TESTDATA / "vulnerable" / "named_function_expression_internal_name_self_call.js")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_module_constant_reassigned_non_numeric_is_flagged():
+    # `LIMIT = 10` followed immediately by `LIMIT = float("inf")` at
+    # module scope - the name was numeric once, but its last binding
+    # isn't, so treating it as a confirmed constant bound lets `n >=
+    # LIMIT` look guarded when it can never actually fire.
+    findings = _run(_TESTDATA / "vulnerable" / "module_constant_reassigned_non_numeric.py")
+    assert len(findings) == 1
+    assert findings[0].confidence == "low"
+
+
 def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
     # A guard condition built from ~1,100 chained `or`s nests the boolean
     # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were

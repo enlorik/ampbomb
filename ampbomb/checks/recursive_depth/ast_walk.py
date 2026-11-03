@@ -291,15 +291,24 @@ def _build_lookup_indices(functions: dict[object, FunctionInfo]):
     methods_by_class: dict[object, dict[str, object]] = {}
     for node, info in functions.items():
         if info.class_node is None:
-            bucket = locals_by_scope.setdefault(info.enclosing_function, {})
-            bucket[info.name] = node
+            locals_by_scope.setdefault(info.enclosing_function, {})[info.name] = node
             if info.alias_name is not None:
-                # A named function expression's own internal name - only
-                # relevant when a self-call inside its body uses it
-                # instead of the outer variable binding - must not
-                # overwrite some unrelated, genuinely different function
-                # that already legitimately owns that name in this scope.
-                bucket.setdefault(info.alias_name, node)
+                # A named function expression's own internal name is
+                # only ever visible to code *inside its own body* calling
+                # itself by that name (JS's self-reference feature for an
+                # otherwise-anonymous expression) - real JS/TS scoping
+                # does not expose it to the enclosing scope at all, where
+                # an unrelated function could legitimately already own
+                # that same name. Registering it there instead - even
+                # with setdefault - risks that exact collision: a
+                # self-call would resolve to the unrelated function
+                # rather than to itself. Keying it by the function's own
+                # node, rather than its enclosing scope, makes
+                # `_resolve_bare_name`'s outward walk check this
+                # function's own internal name first - starting from
+                # `caller_node` itself for a direct self-call - before it
+                # ever reaches the enclosing scope.
+                locals_by_scope.setdefault(node, {})[info.alias_name] = node
         else:
             methods_by_class.setdefault(info.class_node, {})[info.name] = node
     return locals_by_scope, methods_by_class
@@ -564,25 +573,25 @@ def _ordered_parameter_names(function_node, source: bytes) -> list[str]:
 
 
 def module_level_numeric_constants(root, source: bytes) -> set[str]:
-    names = set()
+    # A later module-level reassignment can replace a numeric constant with
+    # something else (`LIMIT = 10` ... `LIMIT = float("inf")`), so a name
+    # must track the numeric-ness of its *most recent* assignment rather
+    # than being added once and never revisited.
+    is_numeric: dict[str, bool] = {}
     for node in root.children:
         candidates = [node, *node.children]
         for candidate in candidates:
             if candidate.type in _ASSIGN_KINDS:
                 left = candidate.child_by_field_name("left")
                 right = candidate.child_by_field_name("right")
-                if left is not None and right is not None and right.type in _NUMBER_KINDS:
-                    names.add(_text(left, source))
+                if left is not None and right is not None:
+                    is_numeric[_text(left, source)] = right.type in _NUMBER_KINDS
             elif candidate.type in _DECLARATOR_KINDS:
                 name_node = candidate.child_by_field_name("name")
                 value_node = candidate.child_by_field_name("value")
-                if (
-                    name_node is not None
-                    and value_node is not None
-                    and value_node.type in _NUMBER_KINDS
-                ):
-                    names.add(_text(name_node, source))
-    return names
+                if name_node is not None and value_node is not None:
+                    is_numeric[_text(name_node, source)] = value_node.type in _NUMBER_KINDS
+    return {name for name, numeric in is_numeric.items() if numeric}
 
 
 def _else_body(else_clause):
