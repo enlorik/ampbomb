@@ -91,3 +91,27 @@ def test_loader_override_without_add_constructor_is_flagged():
 def test_aliased_module_import_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "aliased_module_import.py")
     assert len(findings) == 1
+
+
+def test_custom_loader_with_compose_node_alias_guard_is_not_flagged():
+    # Composer.compose_node is dispatched via normal method resolution
+    # (unlike construct_yaml_map's class-level constructor dict), so counting
+    # AliasEvent occurrences there and raising above a limit is a real guard
+    # with no re-registration step required.
+    findings = _run(_TESTDATA / "safe" / "guarded_compose_node.py")
+    assert findings == []
+
+
+def test_js_yaml_aliased_require_binding_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "js_yaml_aliased_require.js")
+    assert len(findings) == 1
+
+
+def test_js_yaml_named_import_binding_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "js_yaml_named_import.ts")
+    assert len(findings) == 1
+
+
+def test_js_unrelated_module_named_yaml_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "js_unrelated_yaml_named_variable.js")
+    assert findings == []

@@ -19,7 +19,18 @@ _YAML_CALL_NAMES = {
 _ALIAS_NAME_RE = re.compile(r"(?i)alias|anchor")
 _BOUND_NAME_RE = re.compile(r"(?i)max|limit|cap")
 
-_JS_CALL_RE = re.compile(r"(?i)\byaml\.load\s*\(")
+_JS_REQUIRE_RE = re.compile(
+    r"""(?:const|let|var)\s+(\w+)\s*=\s*require\(\s*['"]js-yaml['"]\s*\)"""
+)
+_JS_REQUIRE_DESTRUCTURE_RE = re.compile(
+    r"""(?:const|let|var)\s*\{\s*([^}]*)\}\s*=\s*require\(\s*['"]js-yaml['"]\s*\)"""
+)
+_JS_IMPORT_NAMESPACE_RE = re.compile(
+    r"""import\s+(?:\*\s+as\s+)?(\w+)\s+from\s+['"]js-yaml['"]"""
+)
+_JS_IMPORT_NAMED_RE = re.compile(
+    r"""import\s*\{\s*([^}]*)\}\s*from\s*['"]js-yaml['"]"""
+)
 
 
 def analyze(file_path: Path) -> list[Finding]:
@@ -64,9 +75,17 @@ def _analyze_js(file_path: Path) -> list[Finding]:
     except OSError:
         return []
 
+    module_aliases, bare_load_names = _js_yaml_bindings(source)
+    if not module_aliases and not bare_load_names:
+        return []
+
+    call_patterns = [re.escape(alias) + r"\.load\s*\(" for alias in module_aliases]
+    call_patterns += [r"\b" + re.escape(name) + r"\s*\(" for name in bare_load_names]
+    call_re = re.compile("|".join(call_patterns))
+
     findings = []
     for lineno, line in enumerate(source.splitlines(), start=1):
-        if _JS_CALL_RE.search(line):
+        if call_re.search(line):
             findings.append(
                 Finding(
                     rule_id=_RULE_ID,
@@ -78,6 +97,36 @@ def _analyze_js(file_path: Path) -> list[Finding]:
                 )
             )
     return findings
+
+
+def _js_yaml_bindings(source: str) -> tuple[set[str], set[str]]:
+    """Local names bound to the js-yaml module (namespace-style, so
+    `<name>.load(...)` is recognized) and names bound directly to its `load`
+    export (named import/destructure, so a bare `<name>(...)` is
+    recognized) - covers `require("js-yaml")`, destructured `require`,
+    `import ... from "js-yaml"`, and named `import { load } from "js-yaml"`
+    regardless of the local binding name chosen."""
+    module_aliases = set()
+    bare_load_names = set()
+
+    for match in _JS_REQUIRE_RE.finditer(source):
+        module_aliases.add(match.group(1))
+    for match in _JS_IMPORT_NAMESPACE_RE.finditer(source):
+        module_aliases.add(match.group(1))
+
+    for regex in (_JS_REQUIRE_DESTRUCTURE_RE, _JS_IMPORT_NAMED_RE):
+        for match in regex.finditer(source):
+            for item in match.group(1).split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                parts = item.split(" as ")
+                exported_name = parts[0].strip()
+                local_name = parts[-1].strip()
+                if exported_name == "load":
+                    bare_load_names.add(local_name)
+
+    return module_aliases, bare_load_names
 
 
 def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
@@ -139,13 +188,44 @@ def _guarded_loader_class_names(tree: ast.AST) -> set[str]:
         if not any(_is_loader_base(base) for base in node.bases):
             continue
         for item in node.body:
-            if not isinstance(item, ast.FunctionDef) or item.name != "construct_yaml_map":
+            if not isinstance(item, ast.FunctionDef):
                 continue
-            if _method_enforces_alias_bound(item) and _reregisters_constructor(
-                tree, node.name
-            ):
+            if item.name == "construct_yaml_map":
+                if _method_enforces_alias_bound(item) and _reregisters_constructor(
+                    tree, node.name
+                ):
+                    guarded.add(node.name)
+            elif item.name == "compose_node" and _compose_node_enforces_alias_bound(item):
                 guarded.add(node.name)
     return guarded
+
+
+def _compose_node_enforces_alias_bound(method: ast.FunctionDef) -> bool:
+    """Unlike construct_yaml_map, Composer.compose_node is dispatched through
+    normal method resolution (self.compose_node(...)), so a subclass override
+    here takes effect without any add_constructor-style re-registration.
+    Recognize it as a guard when it both references an alias/anchor event
+    (e.g. yaml.events.AliasEvent) and enforces a numeric or max/limit/cap
+    bound before raising."""
+    references_alias_event = any(
+        isinstance(node, (ast.Name, ast.Attribute)) and _ALIAS_NAME_RE.search(_name_of(node) or "")
+        for node in ast.walk(method)
+    )
+    if not references_alias_event:
+        return False
+    for node in ast.walk(method):
+        if not isinstance(node, ast.Compare):
+            continue
+        operands = [node.left, *node.comparators]
+        names = [_name_of(operand) for operand in operands]
+        has_numeric_bound = any(
+            isinstance(operand, ast.Constant) and isinstance(operand.value, (int, float))
+            for operand in operands
+        )
+        has_named_bound = any(name and _BOUND_NAME_RE.search(name) for name in names)
+        if has_numeric_bound or has_named_bound:
+            return True
+    return False
 
 
 def _reregisters_constructor(tree: ast.AST, class_name: str) -> bool:
