@@ -696,6 +696,18 @@ def test_same_named_local_classes_in_different_factories_do_not_collide():
     assert findings[0].line == 4
 
 
+def test_js_truthy_check_guarding_a_slice_shrink_is_flagged():
+    # `if (!items) return;` then `return f(items.slice(1));` - a
+    # JavaScript array is truthy even when empty, so `!items` only ever
+    # catches `null`/`undefined`, never guards the `[]` a `.slice()`
+    # shrink actually produces. Unlike Python's `not items` (which really
+    # is a correct emptiness check for a list), JS/TS truthiness negation
+    # must not be treated as equivalent to collection emptiness.
+    findings = _run(_TESTDATA / "vulnerable" / "js_truthy_check_guarding_a_slice_shrink.js")
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
 def test_deeply_nested_or_condition_does_not_crash_the_scanner(tmp_path):
     # A guard condition built from ~1,100 chained `or`s nests the boolean
     # AST past Python's own recursion limit. `_walk`/`_walk_own_scope` were

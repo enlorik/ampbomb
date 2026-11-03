@@ -44,7 +44,7 @@ _EXIT_STATEMENT_KINDS = {"return_statement", "raise_statement", "throw_statement
 _BLOCK_KINDS = {"block", "statement_block"}
 
 _EMPTY_CHECK_RE = re.compile(
-    r"(?i)(^not\s+{p}$)|(^!\s*{p}$)|(len\(\s*{p}\s*\)\s*==\s*0)|"
+    r"(?i)(^not\s+{p}$)|(len\(\s*{p}\s*\)\s*==\s*0)|"
     r"({p}\.length\s*===?\s*0)|({p}\s*==\s*(\[\]|\"\"|''))"
 )
 # Deliberately excludes `== None`/`== null`: this check is only ever
@@ -52,6 +52,12 @@ _EMPTY_CHECK_RE = re.compile(
 # which can only ever produce an empty collection, never `None`/`null` - a
 # None-check guarding a slice-shrunk recursion never actually fires and the
 # recursion is genuinely unbounded.
+#
+# Also deliberately excludes the JS/TS truthiness negation `!{p}` (unlike
+# Python's `not {p}`, which really is a correct emptiness check for an
+# empty list/str/dict): a JavaScript/TypeScript array is truthy even when
+# empty, so `if (!items) return;` never fires on `[]` and doesn't guard a
+# `.slice()`-shrinking recursion at all.
 
 @dataclass
 class FunctionInfo:
