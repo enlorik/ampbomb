@@ -35,7 +35,7 @@ def test_js_yaml_load_is_flagged():
 def test_mixed_guarded_and_unguarded_call_flags_only_the_unguarded_one():
     findings = _run(_TESTDATA / "vulnerable" / "mixed_guarded_and_unguarded.py")
     assert len(findings) == 1
-    assert findings[0].line == 19
+    assert findings[0].line == 24
 
 
 def test_full_load_and_unsafe_load_are_flagged():
@@ -78,3 +78,16 @@ def test_custom_loader_guarding_load_all_is_not_flagged():
 def test_file_with_no_yaml_calls_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "no_yaml_calls.ts")
     assert findings == []
+
+
+def test_loader_override_without_add_constructor_is_flagged():
+    # PyYAML dispatches constructors via a class-level dict, not normal method
+    # resolution, so overriding construct_yaml_map without re-registering it
+    # via add_constructor never actually runs - the call must still be flagged.
+    findings = _run(_TESTDATA / "vulnerable" / "unregistered_loader_override.py")
+    assert len(findings) == 1
+
+
+def test_aliased_module_import_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "aliased_module_import.py")
+    assert len(findings) == 1

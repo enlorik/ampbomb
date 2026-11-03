@@ -82,17 +82,31 @@ def _analyze_js(file_path: Path) -> list[Finding]:
 
 def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
     imported_yaml_names = _imported_yaml_names(tree)
+    yaml_module_aliases = _yaml_module_aliases(tree)
     results = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
         if isinstance(func, ast.Attribute) and func.attr in _YAML_CALL_NAMES:
-            if isinstance(func.value, ast.Name) and func.value.id == "yaml":
+            if isinstance(func.value, ast.Name) and func.value.id in yaml_module_aliases:
                 results.append(node)
         elif isinstance(func, ast.Name) and func.id in imported_yaml_names:
             results.append(node)
     return results
+
+
+def _yaml_module_aliases(tree: ast.AST) -> set[str]:
+    """Local names bound to the `yaml` module itself, so `import yaml as y`
+    followed by `y.safe_load(...)` is still recognized."""
+    aliases = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Import):
+            continue
+        for alias in node.names:
+            if alias.name == "yaml":
+                aliases.add(alias.asname or alias.name)
+    return aliases
 
 
 def _imported_yaml_names(tree: ast.AST) -> set[str]:
@@ -110,9 +124,14 @@ def _imported_yaml_names(tree: ast.AST) -> set[str]:
 
 
 def _guarded_loader_class_names(tree: ast.AST) -> set[str]:
-    """Names of classes that subclass a *Loader and override construct_yaml_map
+    """Names of classes that subclass a *Loader, override construct_yaml_map
     with a comparison that both references an alias/anchor-named value and
-    enforces a numeric or max/limit/cap-named bound on it."""
+    enforces a numeric or max/limit/cap-named bound on it, AND actually
+    re-register that override via add_constructor. PyYAML's constructors are
+    stored as plain function references in a class-level dict, not resolved
+    through normal method dispatch, so overriding construct_yaml_map alone
+    has no effect unless the subclass also calls add_constructor to point
+    the tag back at its own override."""
     guarded = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.ClassDef):
@@ -122,9 +141,30 @@ def _guarded_loader_class_names(tree: ast.AST) -> set[str]:
         for item in node.body:
             if not isinstance(item, ast.FunctionDef) or item.name != "construct_yaml_map":
                 continue
-            if _method_enforces_alias_bound(item):
+            if _method_enforces_alias_bound(item) and _reregisters_constructor(
+                tree, node.name
+            ):
                 guarded.add(node.name)
     return guarded
+
+
+def _reregisters_constructor(tree: ast.AST, class_name: str) -> bool:
+    for node in ast.walk(tree):
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "add_constructor"
+        ):
+            continue
+        args = list(node.args) + [kw.value for kw in node.keywords]
+        if any(
+            isinstance(arg, ast.Attribute)
+            and arg.attr == "construct_yaml_map"
+            and _name_of(arg.value) == class_name
+            for arg in args
+        ):
+            return True
+    return False
 
 
 def _method_enforces_alias_bound(method: ast.FunctionDef) -> bool:
