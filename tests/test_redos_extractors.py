@@ -39,6 +39,48 @@ def test_java_pattern_compile_extracted(tmp_path):
     assert "(a+)+$" in patterns
 
 
+def test_python_raw_string_with_escaped_quote_is_extracted_in_full(tmp_path):
+    # r"...\"$" is a valid raw string literal whose value keeps the
+    # backslash - stopping extraction at that escaped quote instead of the
+    # real closing quote truncates the pattern and drops the trailing `$`.
+    content = (
+        "import re\n\n"
+        'PATTERN = re.compile(r"^(a+)+\\"$")\n'
+    )
+    file_path = _write(tmp_path, "validator.py", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert r'^(a+)+\"$' in patterns
+
+
+def test_java_pattern_compile_with_escaped_quote_is_extracted_in_full(tmp_path):
+    # The Java string literal "^(a+)+\\\"$" decodes to the regex ^(a+)+\"$
+    # (one backslash, then a literal quote) - stopping extraction at that
+    # escaped quote instead of the real closing quote truncates the
+    # pattern and drops the trailing `$`.
+    content = (
+        "import java.util.regex.Pattern;\n\n"
+        "class Validator {\n"
+        '    static Pattern TOKEN = Pattern.compile("^(a+)+\\\\\\"$");\n'
+        "}\n"
+    )
+    file_path = _write(tmp_path, "Validator.java", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert r'^(a+)+\"$' in patterns
+
+
+def test_js_new_regexp_with_escaped_quote_is_extracted_in_full(tmp_path):
+    content = 'const pattern = new RegExp("^(a+)+\\\\\\"$");\n'
+    file_path = _write(tmp_path, "validator.js", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert r'^(a+)+\"$' in patterns
+
+
 def test_cpp_file_produces_zero_patterns_and_no_crash(tmp_path):
     content = (
         "#include <regex>\n\n"
