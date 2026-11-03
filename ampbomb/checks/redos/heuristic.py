@@ -16,6 +16,17 @@ _NON_GROUP_SUSPICIOUS_RE = re.compile(
     r'|\.[*+][^|)]{0,5}\.[*+]'      # .*.* style
 )
 
+# Two (or more) quantified atoms sitting directly next to each other -
+# a+a+a+ style - is cubic/exponential whenever the atoms can match
+# overlapping characters, since the engine has to try every way of
+# splitting the input between them. Whether they actually overlap needs
+# real analysis (that's what automata.py/timing.py are for); here it's
+# enough to notice the adjacency so the pair reaches confirmation.
+_ATOM = r'(?:\\.|\[[^\]]*\]|[^(){}|\[\]\\])'
+_ADJACENT_REPEATS_RE = re.compile(
+    rf'{_ATOM}(?:[+*]|\{{\d+,?\d*\}})' * 2
+)
+
 
 def _has_suspicious_group(pattern: str) -> bool:
     # A group that can itself backtrack ambiguously (via a nested quantifier
@@ -40,6 +51,8 @@ def _has_suspicious_group(pattern: str) -> bool:
 
 
 def is_suspicious(pattern: str) -> bool:
-    return _has_suspicious_group(pattern) or bool(
-        _NON_GROUP_SUSPICIOUS_RE.search(pattern)
+    return (
+        _has_suspicious_group(pattern)
+        or bool(_NON_GROUP_SUSPICIOUS_RE.search(pattern))
+        or bool(_ADJACENT_REPEATS_RE.search(pattern))
     )

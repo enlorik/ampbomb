@@ -26,3 +26,14 @@ def test_plain_repeated_group_without_inner_ambiguity_is_not_suspicious():
 
 def test_unparenthesized_literal_is_not_suspicious():
     assert not is_suspicious("a{1,50}")
+
+
+def test_adjacent_quantified_atoms_without_a_group_are_suspicious():
+    # a+a+a+ has no group at all, but three quantified atoms back to back
+    # that can all match the same characters is the cubic-backtracking
+    # shape just as much as a repeated group is.
+    assert is_suspicious("^a+a+a+$")
+
+
+def test_single_quantified_atom_is_not_suspicious():
+    assert not is_suspicious("a+")
