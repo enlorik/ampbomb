@@ -42,6 +42,16 @@ def test_oversized_repetition_count_does_not_crash_the_scan():
     assert result.vulnerable is False
 
 
+def test_embedded_null_byte_does_not_crash_the_scan():
+    # A pattern containing an actual NUL character is valid regex source,
+    # but subprocess.run() can't pass it through argv - it raises
+    # ValueError ("embedded null byte") instead of running at all, same as
+    # the ARG_MAX/E2BIG OSError case above.
+    result = timing.check_pattern("a\x00+", timeout=1.0)
+
+    assert result.vulnerable is False
+
+
 def test_known_vulnerable_pattern_times_out_and_is_flagged():
     result = timing.check_pattern(r"(a+)+$", timeout=1.0, n=30)
 

@@ -39,6 +39,16 @@ def test_known_safe_pattern_is_not_flagged():
     assert result.attack_string is None
 
 
+def test_embedded_null_byte_raises_automata_unavailable_instead_of_crashing():
+    # A pattern containing an actual NUL character is valid regex source
+    # (Node accepts it), but subprocess.run() can't carry it through argv -
+    # it raises ValueError ("embedded null byte") instead of running at
+    # all. That must surface as AutomataUnavailable (routing to the timing
+    # fallback) rather than escaping and aborting the whole scan.
+    with pytest.raises(automata.AutomataUnavailable):
+        automata.check_pattern("a\x00+")
+
+
 @pytest.mark.parametrize(
     "pattern",
     [

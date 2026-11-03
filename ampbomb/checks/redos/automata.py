@@ -133,7 +133,13 @@ def check_pattern(
                 check=False,
             )
         stdout = out_path.read_text(errors="replace")
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        # A pattern containing an actual NUL character is valid regex
+        # source (Node itself accepts it), but subprocess.run() can't pass
+        # it through argv - it raises ValueError ("embedded null byte")
+        # instead of running at all, same as the ARG_MAX/E2BIG OSError
+        # case below. One such literal must leave the pattern unconfirmed,
+        # not abort the whole scan.
         raise AutomataUnavailable(f"failed to invoke redos-detector: {exc}") from exc
     finally:
         out_path.unlink(missing_ok=True)
