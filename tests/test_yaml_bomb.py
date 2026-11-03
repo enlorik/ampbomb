@@ -338,3 +338,21 @@ def test_with_statement_variable_shadows_import_is_not_flagged():
 def test_js_yaml_call_with_spaced_dot_is_flagged():
     findings = _run(_TESTDATA / "vulnerable" / "js_yaml_call_with_spaced_dot.js")
     assert len(findings) == 1
+
+
+def test_function_resolves_a_later_module_import_is_flagged():
+    # Python looks up a function's free variables at call time, not
+    # definition time - an import placed after the def must still be
+    # visible to the function's body.
+    findings = _run(_TESTDATA / "vulnerable" / "function_resolves_later_module_import.py")
+    assert len(findings) == 1
+
+
+def test_method_resolves_a_later_module_import_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "method_resolves_later_module_import.py")
+    assert len(findings) == 1
+
+
+def test_method_default_sees_class_body_local_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "method_default_sees_class_body_local.py")
+    assert len(findings) == 1

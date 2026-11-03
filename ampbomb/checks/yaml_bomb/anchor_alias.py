@@ -429,13 +429,15 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
     results = []
 
     def visit_expr(node: ast.AST, bindings: dict[str, str]) -> None:
-        """Find Call nodes within a single expression, handling any
-        function/class literal it contains via its own scoping rules."""
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            visit_function(node, bindings)
-            return
-        if isinstance(node, ast.ClassDef):
-            visit_class(node, bindings)
+        """Find Call nodes within a single expression. A Lambda is the
+        only function/class literal that can appear in expression
+        position (def/class are always statements) - its defaults and
+        body are resolved together, immediately, as a deliberate
+        simplification (unlike a `def`, it's rarely referenced by a name
+        defined later in the enclosing scope)."""
+        if isinstance(node, ast.Lambda):
+            visit_function_defaults(node, bindings)
+            visit_function_body(node, bindings)
             return
         if isinstance(node, ast.Call):
             func = node.func
@@ -471,20 +473,27 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
                 if isinstance(item.optional_vars, ast.Name):
                     bindings[item.optional_vars.id] = "other"
 
-    def visit_body(stmts: list[ast.stmt], bindings: dict[str, str]) -> None:
+    def visit_body(
+        stmts: list[ast.stmt], bindings: dict[str, str], deferred: list[tuple]
+    ) -> None:
         """Process a flat statement list in order: a call is resolved
         against the bindings as they stood *before* its own statement's
         binding effect takes hold, so `yaml = yaml.safe_load(x)` still sees
         the import on its right-hand side. Nested if/for/while/try/with
         blocks are flattened into the same sequential scope - real
         branch/loop control flow isn't modeled, a deliberate simplification
-        consistent with this checker's no-taint-tracking v1 scope."""
+        consistent with this checker's no-taint-tracking v1 scope. A def's
+        *body* isn't visited here - it's queued onto `deferred` (keyed to
+        this same `bindings` object) and resolved once the enclosing scope
+        reaches its final state, since Python looks up a function's free
+        variables at call time, not definition time."""
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit_function(stmt, bindings)
+                visit_function_defaults(stmt, bindings)
+                deferred.append((stmt, bindings))
                 continue
             if isinstance(stmt, ast.ClassDef):
-                visit_class(stmt, bindings)
+                visit_class(stmt, bindings, deferred)
                 continue
             # Only visit this statement's own header expression(s) here -
             # a compound statement's nested body belongs to
@@ -502,13 +511,13 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
                     visit_expr(expr, bindings)
             apply_binding_effect(stmt, bindings)
             for nested_body in _nested_statement_lists(stmt):
-                visit_body(nested_body, bindings)
+                visit_body(nested_body, bindings, deferred)
 
-    def visit_function(func_node: ast.AST, enclosing_bindings: dict[str, str]) -> None:
+    def visit_function_defaults(func_node: ast.AST, enclosing_bindings: dict[str, str]) -> None:
+        """Defaults, decorators, and the return annotation are evaluated at
+        definition time in the *enclosing* scope - a parameter can't
+        shadow the module inside its own default expression."""
         args = func_node.args
-        # Defaults, decorators, and the return annotation are evaluated at
-        # definition time in the *enclosing* scope - a parameter can't
-        # shadow the module inside its own default expression.
         for default in (*args.defaults, *(d for d in args.kw_defaults if d is not None)):
             visit_expr(default, enclosing_bindings)
         if not isinstance(func_node, ast.Lambda):
@@ -517,6 +526,8 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
             if func_node.returns is not None:
                 visit_expr(func_node.returns, enclosing_bindings)
 
+    def visit_function_body(func_node: ast.AST, enclosing_bindings: dict[str, str]) -> None:
+        args = func_node.args
         scope_bindings = dict(enclosing_bindings)
         for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
             scope_bindings[arg.arg] = "other"
@@ -527,24 +538,38 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
 
         if isinstance(func_node, ast.Lambda):
             visit_expr(func_node.body, scope_bindings)
-        else:
-            visit_body(func_node.body, scope_bindings)
+            return
+        own_deferred: list[tuple] = []
+        visit_body(func_node.body, scope_bindings, own_deferred)
+        for deferred_func, deferred_bindings in own_deferred:
+            visit_function_body(deferred_func, deferred_bindings)
 
-    def visit_class(class_node: ast.ClassDef, enclosing_bindings: dict[str, str]) -> None:
+    def visit_class(
+        class_node: ast.ClassDef, enclosing_bindings: dict[str, str], outer_deferred: list[tuple]
+    ) -> None:
         for decorator in class_node.decorator_list:
             visit_expr(decorator, enclosing_bindings)
         for base in class_node.bases:
             visit_expr(base, enclosing_bindings)
         # The class body gets its own scope for its own direct statements,
-        # but a method defined inside it does NOT close over that scope -
-        # Python methods only see the scope enclosing the class itself.
+        # which run immediately at class-definition time - but a method
+        # defined inside it does NOT close over that scope (Python methods
+        # only see the scope enclosing the class itself), and its body is
+        # deferred against *that* enclosing scope's final state, same as
+        # any other function.
         class_bindings = dict(enclosing_bindings)
         for stmt in class_node.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                visit_function(stmt, enclosing_bindings)
+                # Defaults run as part of the class body's own sequential
+                # execution (`class C: x = 1; def m(self, y=x): ...` really
+                # does bind y=1), so they see class_bindings - but the
+                # method's *body* doesn't close over the class namespace,
+                # so its deferred resolution uses enclosing_bindings.
+                visit_function_defaults(stmt, class_bindings)
+                outer_deferred.append((stmt, enclosing_bindings))
                 continue
             if isinstance(stmt, ast.ClassDef):
-                visit_class(stmt, enclosing_bindings)
+                visit_class(stmt, enclosing_bindings, outer_deferred)
                 continue
             headers = _header_expressions(stmt)
             if headers is None:
@@ -555,9 +580,12 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
                     visit_expr(expr, class_bindings)
             apply_binding_effect(stmt, class_bindings)
             for nested_body in _nested_statement_lists(stmt):
-                visit_body(nested_body, class_bindings)
+                visit_body(nested_body, class_bindings, outer_deferred)
 
-    visit_body(tree.body, {})
+    module_deferred: list[tuple] = []
+    visit_body(tree.body, {}, module_deferred)
+    for deferred_func, deferred_bindings in module_deferred:
+        visit_function_body(deferred_func, deferred_bindings)
     return results
 
 
