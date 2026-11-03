@@ -84,6 +84,19 @@ def _unescape_backslashes(text: str, quote: str = '"') -> str:
     return "".join(out)
 
 
+_JAVA_QUOTE_RE = re.compile(r'\\Q(.*?)(?:\\E|$)')
+
+
+def _resolve_java_quote_literal(pattern: str) -> str:
+    # java.util.regex.Pattern's \Q...\E quotes everything between as
+    # literal text, not regex syntax (and quotes to the end of the pattern
+    # if there's no closing \E). Both confirmation engines model
+    # JS/Python regex syntax, neither of which understands \Q/\E, so
+    # without this a quoted "(a+)+" reads as real catastrophic-
+    # backtracking syntax instead of nine literal characters.
+    return _JAVA_QUOTE_RE.sub(lambda m: re.escape(m.group(1)), pattern)
+
+
 @dataclass
 class ExtractedPattern:
     file_path: str
@@ -137,7 +150,7 @@ def extract_from_line(line: str, lang: str) -> list[tuple[str, str, bool, bool]]
                 patterns.append((p, "", False, False))
     elif lang == "java":
         for m in _JAVA_EXTRACTOR.finditer(line):
-            p = _unescape_backslashes(m.group(2), m.group(1))
+            p = _resolve_java_quote_literal(_unescape_backslashes(m.group(2), m.group(1)))
             if p and len(p) >= 3:
                 patterns.append((p, "", False, False))
     return patterns

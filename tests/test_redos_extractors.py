@@ -168,6 +168,26 @@ def test_java_string_escapes_are_decoded(tmp_path):
     assert r"^(\\w+)+$" not in patterns
 
 
+def test_java_quote_literal_is_escaped_not_left_as_regex_syntax(tmp_path):
+    # java.util.regex.Pattern's \Q...\E quotes everything between as
+    # literal text, not regex syntax - Java itself matches `(a+)+` here as
+    # nine literal characters. Both confirmation engines model JS/Python
+    # regex syntax, which has no \Q/\E, so passing it through unresolved
+    # reads the quoted text as real catastrophic-backtracking syntax.
+    content = (
+        "import java.util.regex.Pattern;\n\n"
+        "class Validator {\n"
+        '    static Pattern TOKEN = Pattern.compile("^\\\\Q(a+)+\\\\E$");\n'
+        "}\n"
+    )
+    file_path = _write(tmp_path, "Validator.java", content)
+
+    patterns = {p.pattern for p in extract_from_file(file_path)}
+
+    assert r"^\(a\+\)\+$" in patterns
+    assert r"^\Q(a+)+\E$" not in patterns
+
+
 def test_js_regex_literal_flags_are_captured(tmp_path):
     content = "const pattern = /^(a|A)+$/i;\n"
     file_path = _write(tmp_path, "validator.js", content)
