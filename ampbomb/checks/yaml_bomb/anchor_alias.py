@@ -157,15 +157,32 @@ def _analyze_js(file_path: Path) -> list[Finding]:
         return []
 
     call_suffix = r"\.(?:" + "|".join(_JS_YAML_CALL_NAMES) + r")\s*\("
-    call_patterns = [r"\b" + re.escape(alias) + call_suffix for alias in module_aliases]
-    # (?<!\.) keeps a bare imported name from matching a property access on
-    # an unrelated object (e.g. `obj.load(raw)` where `obj` is unrelated).
-    call_patterns += [r"(?<!\.)\b" + re.escape(name) + r"\s*\(" for name in bare_load_names]
-    call_re = re.compile("|".join(call_patterns))
-
     call_source = _strip_js_string_literals(source)
+    shadow_ranges = _js_function_param_shadow_ranges(call_source, module_aliases | bare_load_names)
+
     findings = []
-    for match in call_re.finditer(call_source):
+    for alias in module_aliases:
+        pattern = re.compile(r"\b" + re.escape(alias) + call_suffix)
+        _collect_js_findings(pattern, call_source, alias, shadow_ranges, file_path, findings)
+    for name in bare_load_names:
+        # (?<!\.) keeps a bare imported name from matching a property
+        # access on an unrelated object (e.g. `obj.load(raw)`).
+        pattern = re.compile(r"(?<!\.)\b" + re.escape(name) + r"\s*\(")
+        _collect_js_findings(pattern, call_source, name, shadow_ranges, file_path, findings)
+    return findings
+
+
+def _collect_js_findings(
+    pattern: re.Pattern,
+    call_source: str,
+    name: str,
+    shadow_ranges: dict[str, list[tuple[int, int]]],
+    file_path: Path,
+    findings: list[Finding],
+) -> None:
+    for match in pattern.finditer(call_source):
+        if any(start <= match.start() < end for start, end in shadow_ranges.get(name, [])):
+            continue
         lineno = call_source.count("\n", 0, match.start()) + 1
         findings.append(
             Finding(
@@ -177,7 +194,46 @@ def _analyze_js(file_path: Path) -> list[Finding]:
                 confidence="medium",
             )
         )
-    return findings
+
+
+_JS_FUNCTION_HEADER_RE = re.compile(
+    r"function\s*\w*\s*\(([^)]*)\)\s*\{"
+    r"|\(([^)]*)\)\s*=>\s*\{"
+    r"|(\w+)\s*=>\s*\{"
+)
+
+
+def _js_function_param_shadow_ranges(
+    source: str, candidate_names: set[str]
+) -> dict[str, list[tuple[int, int]]]:
+    """Body ranges of function-like scopes whose own parameter list
+    shadows one of the resolved yaml binding names, so a call inside that
+    body using the same name can't be the imported yaml function - e.g.
+    `function parse(yaml, raw) { return yaml.load(raw); }` called with an
+    unrelated parser. Only brace-bodied functions/arrows are recognized;
+    expression-bodied arrows (`x => x.load()`) are not analyzed for
+    shadowing, a deliberate v1 limitation."""
+    if not candidate_names:
+        return {}
+    shadow_ranges: dict[str, list[tuple[int, int]]] = {}
+    n = len(source)
+    for match in _JS_FUNCTION_HEADER_RE.finditer(source):
+        params_text = next((g for g in match.groups() if g is not None), "")
+        params = {p.split("=")[0].strip() for p in params_text.split(",") if p.strip()}
+        shadowed = params & candidate_names
+        if not shadowed:
+            continue
+        i = match.end()
+        depth = 1
+        while i < n and depth > 0:
+            if source[i] == "{":
+                depth += 1
+            elif source[i] == "}":
+                depth -= 1
+            i += 1
+        for name in shadowed:
+            shadow_ranges.setdefault(name, []).append((match.end(), i))
+    return shadow_ranges
 
 
 def _strip_js_comments(source: str) -> str:
@@ -367,33 +423,19 @@ def _js_yaml_bindings(source: str) -> tuple[set[str], set[str]]:
 
 def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
     """Resolve each bare/attribute call against the binding actually visible
-    at that point in the scope chain, so a function parameter or local
-    variable that shadows an imported yaml name (or a different function's
-    own `from yaml import ...`) isn't mistaken for the real import."""
+    at that point - in the scope chain *and* in statement order - so a
+    function parameter, a class body's own scope, or a later reassignment
+    doesn't get mistaken for (or wrongly mask) the real yaml import."""
     results = []
 
-    def visit(node: ast.AST, bindings: dict[str, str]) -> None:
+    def visit_expr(node: ast.AST, bindings: dict[str, str]) -> None:
+        """Find Call nodes within a single expression, handling any
+        function/class literal it contains via its own scoping rules."""
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-            # Parameter defaults, decorators, and the return annotation are
-            # evaluated at definition time in the *enclosing* scope - a
-            # parameter can't shadow the module inside its own default
-            # expression (`def f(yaml=yaml.safe_load(raw)): ...`).
-            args = node.args
-            for default in (*args.defaults, *(d for d in args.kw_defaults if d is not None)):
-                visit(default, bindings)
-            if not isinstance(node, ast.Lambda):
-                for decorator in node.decorator_list:
-                    visit(decorator, bindings)
-                if node.returns is not None:
-                    visit(node.returns, bindings)
-
-            scope_bindings = dict(bindings)
-            scope_bindings.update(_own_scope_yaml_bindings(node))
-            if isinstance(node, ast.Lambda):
-                visit(node.body, scope_bindings)
-            else:
-                for stmt in node.body:
-                    visit(stmt, scope_bindings)
+            visit_function(node, bindings)
+            return
+        if isinstance(node, ast.ClassDef):
+            visit_class(node, bindings)
             return
         if isinstance(node, ast.Call):
             func = node.func
@@ -403,57 +445,112 @@ def _find_yaml_calls(tree: ast.AST) -> list[ast.Call]:
             elif isinstance(func, ast.Name) and bindings.get(func.id) == "yaml_call":
                 results.append(node)
         for child in ast.iter_child_nodes(node):
-            visit(child, bindings)
+            visit_expr(child, bindings)
 
-    visit(tree, _own_scope_yaml_bindings(tree))
+    def apply_binding_effect(stmt: ast.AST, bindings: dict[str, str]) -> None:
+        """Mutate `bindings` to reflect what this statement itself binds,
+        for statements that come after it in the same scope."""
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "yaml":
+            for alias in stmt.names:
+                if alias.name in _YAML_CALL_NAMES:
+                    bindings[alias.asname or alias.name] = "yaml_call"
+        elif isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                if alias.name == "yaml":
+                    bindings[alias.asname or alias.name] = "yaml_module"
+        elif isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    bindings[target.id] = "other"
+        elif isinstance(stmt, (ast.AnnAssign, ast.For, ast.AsyncFor)) and isinstance(
+            stmt.target, ast.Name
+        ):
+            bindings[stmt.target.id] = "other"
+
+    def visit_body(stmts: list[ast.stmt], bindings: dict[str, str]) -> None:
+        """Process a flat statement list in order: a call is resolved
+        against the bindings as they stood *before* its own statement's
+        binding effect takes hold, so `yaml = yaml.safe_load(x)` still sees
+        the import on its right-hand side. Nested if/for/while/try/with
+        blocks are flattened into the same sequential scope - real
+        branch/loop control flow isn't modeled, a deliberate simplification
+        consistent with this checker's no-taint-tracking v1 scope."""
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit_function(stmt, bindings)
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                visit_class(stmt, bindings)
+                continue
+            for child in ast.iter_child_nodes(stmt):
+                visit_expr(child, bindings)
+            apply_binding_effect(stmt, bindings)
+            for nested_body in _nested_statement_lists(stmt):
+                visit_body(nested_body, bindings)
+
+    def visit_function(func_node: ast.AST, enclosing_bindings: dict[str, str]) -> None:
+        args = func_node.args
+        # Defaults, decorators, and the return annotation are evaluated at
+        # definition time in the *enclosing* scope - a parameter can't
+        # shadow the module inside its own default expression.
+        for default in (*args.defaults, *(d for d in args.kw_defaults if d is not None)):
+            visit_expr(default, enclosing_bindings)
+        if not isinstance(func_node, ast.Lambda):
+            for decorator in func_node.decorator_list:
+                visit_expr(decorator, enclosing_bindings)
+            if func_node.returns is not None:
+                visit_expr(func_node.returns, enclosing_bindings)
+
+        scope_bindings = dict(enclosing_bindings)
+        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+            scope_bindings[arg.arg] = "other"
+        if args.vararg:
+            scope_bindings[args.vararg.arg] = "other"
+        if args.kwarg:
+            scope_bindings[args.kwarg.arg] = "other"
+
+        if isinstance(func_node, ast.Lambda):
+            visit_expr(func_node.body, scope_bindings)
+        else:
+            visit_body(func_node.body, scope_bindings)
+
+    def visit_class(class_node: ast.ClassDef, enclosing_bindings: dict[str, str]) -> None:
+        for decorator in class_node.decorator_list:
+            visit_expr(decorator, enclosing_bindings)
+        for base in class_node.bases:
+            visit_expr(base, enclosing_bindings)
+        # The class body gets its own scope for its own direct statements,
+        # but a method defined inside it does NOT close over that scope -
+        # Python methods only see the scope enclosing the class itself.
+        class_bindings = dict(enclosing_bindings)
+        for stmt in class_node.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit_function(stmt, enclosing_bindings)
+                continue
+            if isinstance(stmt, ast.ClassDef):
+                visit_class(stmt, enclosing_bindings)
+                continue
+            for child in ast.iter_child_nodes(stmt):
+                visit_expr(child, class_bindings)
+            apply_binding_effect(stmt, class_bindings)
+            for nested_body in _nested_statement_lists(stmt):
+                visit_body(nested_body, class_bindings)
+
+    visit_body(tree.body, {})
     return results
 
 
-def _own_scope_yaml_bindings(scope_node: ast.AST) -> dict[str, str]:
-    """Names bound directly within this scope's own statements (function
-    parameters, assignment targets, imports) - never descending into a
-    nested function/class, which gets its own independent scope. Maps each
-    name to "yaml_module" (`import yaml as X`), "yaml_call" (`from yaml
-    import safe_load as X`), or "other" (anything else that rebinds the
-    name, shadowing whatever the enclosing scope bound it to)."""
-    bindings: dict[str, str] = {}
-
-    def shadow(name: str) -> None:
-        bindings[name] = "other"
-
-    def walk(node: ast.AST) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
-                continue
-            if isinstance(child, ast.ImportFrom) and child.module == "yaml":
-                for alias in child.names:
-                    if alias.name in _YAML_CALL_NAMES:
-                        bindings[alias.asname or alias.name] = "yaml_call"
-            elif isinstance(child, ast.Import):
-                for alias in child.names:
-                    if alias.name == "yaml":
-                        bindings[alias.asname or alias.name] = "yaml_module"
-            elif isinstance(child, ast.Assign):
-                for target in child.targets:
-                    if isinstance(target, ast.Name):
-                        shadow(target.id)
-            elif isinstance(child, (ast.AnnAssign, ast.For, ast.AsyncFor)) and isinstance(
-                child.target, ast.Name
-            ):
-                shadow(child.target.id)
-            walk(child)
-
-    if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
-        args = scope_node.args
-        for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
-            shadow(arg.arg)
-        if args.vararg:
-            shadow(args.vararg.arg)
-        if args.kwarg:
-            shadow(args.kwarg.arg)
-
-    walk(scope_node)
-    return bindings
+def _nested_statement_lists(stmt: ast.AST) -> list[list[ast.stmt]]:
+    """Statement lists belonging to the *same* scope as `stmt` itself
+    (if/for/while/try/with bodies), as opposed to a nested function or
+    class, which introduces its own scope and is handled separately."""
+    if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+        return [stmt.body, stmt.orelse]
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return [stmt.body]
+    if isinstance(stmt, ast.Try):
+        return [stmt.body, stmt.orelse, stmt.finalbody] + [h.body for h in stmt.handlers]
+    return []
 
 
 def _guarded_loader_class_names(tree: ast.AST) -> set[str]:

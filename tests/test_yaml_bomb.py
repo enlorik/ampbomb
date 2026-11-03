@@ -293,3 +293,23 @@ def test_default_value_call_is_resolved_in_the_enclosing_scope():
 def test_js_bare_name_property_access_is_not_flagged():
     findings = _run(_TESTDATA / "safe" / "js_bare_name_property_access_collision.js")
     assert findings == []
+
+
+def test_reassignment_does_not_hide_an_earlier_unguarded_call():
+    findings = _run(_TESTDATA / "vulnerable" / "reassignment_does_not_hide_earlier_call.py")
+    assert len(findings) == 1
+
+
+def test_class_body_level_call_is_flagged():
+    findings = _run(_TESTDATA / "vulnerable" / "class_body_level_call.py")
+    assert len(findings) == 1
+
+
+def test_method_does_not_see_class_body_import_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "method_does_not_see_class_body_import.py")
+    assert findings == []
+
+
+def test_js_function_parameter_shadows_module_binding_is_not_flagged():
+    findings = _run(_TESTDATA / "safe" / "js_parameter_shadows_module_binding.js")
+    assert findings == []
