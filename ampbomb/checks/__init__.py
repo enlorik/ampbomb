@@ -8,4 +8,5 @@ def register_check(cls: type[Check]) -> type[Check]:
     return cls
 
 
+from ampbomb.checks.redos.check import RedosCheck  # noqa
 from ampbomb.checks.decompression.check import DecompressionBombCheck  # noqa

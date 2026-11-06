@@ -25,6 +25,12 @@ ampbomb = "ampbomb.cli:main"
 [tool.setuptools.packages.find]
 include = ["ampbomb*"]
 
+# The vendored redos-detector CLI that automata.py shells out to - it has to
+# ship inside the ampbomb package itself so a non-editable install (e.g. from
+# a built wheel) can still find it at runtime.
+[tool.setuptools.package-data]
+ampbomb = ["vendor/node/**/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
