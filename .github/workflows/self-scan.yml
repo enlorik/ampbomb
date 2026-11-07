@@ -1,0 +1,26 @@
+name: Self-scan
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  self-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run ampbomb against this repo
+        uses: ./
+        with:
+          path: "."
+          format: "sarif"
+          fail-on-severity: "none"
+
+      - name: Upload SARIF to code scanning
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: ampbomb-results.sarif

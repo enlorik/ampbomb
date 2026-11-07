@@ -11,6 +11,13 @@ _SEVERITY_TO_SARIF_LEVEL = {
     "low": "note",
 }
 
+SEVERITY_RANK = {
+    "low": 0,
+    "medium": 1,
+    "high": 2,
+    "critical": 3,
+}
+
 
 def to_json(findings: list[Finding]) -> str:
     return json.dumps(
