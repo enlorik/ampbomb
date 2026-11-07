@@ -1,0 +1,10 @@
+def outer():
+    def helper(n):
+        return helper(n - 1)
+    return helper(5)
+
+
+def helper(n, max_n=10):
+    if n > max_n:
+        return
+    return helper(n + 1, max_n)

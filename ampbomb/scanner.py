@@ -8,12 +8,14 @@ SKIP_DIRS = {"vendor", "node_modules", "dist", ".git", "target"}
 MAX_FILE_SIZE = 200 * 1024 * 1024
 
 
-def scan(root: Path) -> list[Finding]:
+def scan(root: Path, exclude_checks: frozenset[str] = frozenset()) -> list[Finding]:
     root = Path(root)
     if not root.exists():
         raise FileNotFoundError(f"scan path does not exist: {root}")
 
-    checks = [check_cls() for check_cls in CHECK_REGISTRY]
+    checks = [
+        check_cls() for check_cls in CHECK_REGISTRY if check_cls.name not in exclude_checks
+    ]
     findings: list[Finding] = []
 
     if root.is_file():
