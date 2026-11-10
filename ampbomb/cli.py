@@ -28,6 +28,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scan_parser.add_argument("--output", help="write output to this file instead of stdout")
     scan_parser.add_argument(
+        "--fail-on-severity",
+        dest="fail_on_severity",
+        choices=["critical", "high", "medium", "low", "none"],
+        default=None,
+        help="exit with a non-zero status if any finding is at or above this severity",
+    )
+    scan_parser.add_argument(
         "--experimental-recursive-depth",
         dest="experimental_recursive_depth",
         action=argparse.BooleanOptionalAction,
@@ -71,6 +78,12 @@ def _run_scan(args: argparse.Namespace) -> int:
         Path(args.output).write_text(output_text)
     else:
         print(output_text)
+
+    if args.fail_on_severity and args.fail_on_severity != "none" and any(
+        report.SEVERITY_RANK.get(f.severity, 0) >= report.SEVERITY_RANK[args.fail_on_severity]
+        for f in findings
+    ):
+        return 1
 
     return 0
 
