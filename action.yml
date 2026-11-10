@@ -1,0 +1,33 @@
+name: "ampbomb"
+description: "Scan for algorithmic-complexity DoS bugs: ReDoS, decompression bombs, YAML billion-laughs, recursive-depth blowups"
+author: "ampbomb contributors"
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  path:
+    description: "Path to scan, relative to the repo root"
+    required: false
+    default: "."
+  format:
+    description: "Output format: json, sarif, or markdown"
+    required: false
+    default: "sarif"
+  fail-on-severity:
+    description: "Fail the action if a finding at or above this severity is found (critical, high, medium, low)"
+    required: false
+    default: "high"
+
+runs:
+  using: "docker"
+  image: "Dockerfile"
+  args:
+    - "scan"
+    - ${{ inputs.path }}
+    - "--format"
+    - ${{ inputs.format }}
+    - "--output"
+    - "ampbomb-results.${{ inputs.format }}"
+    - "--fail-on-severity"
+    - ${{ inputs.fail-on-severity }}
