@@ -3,6 +3,7 @@ from pathlib import Path
 from ampbomb.cli import main
 
 _UNBOUNDED_RECURSION = Path("testdata/recursive_depth/vulnerable/unbounded_descent.py")
+_YAML_BILLION_LAUGHS = Path("testdata/yaml_bomb/vulnerable/plain_safe_load.py")
 
 
 def test_scan_empty_dir_exits_zero_with_no_findings(tmp_path, capsys):
@@ -24,7 +25,7 @@ def test_scan_nonexistent_path_exits_nonzero(tmp_path, capsys):
 
 def test_fail_on_severity_exits_nonzero_when_threshold_met(capsys):
     exit_code = main(
-        ["scan", str(_UNBOUNDED_RECURSION), "--format", "json", "--fail-on-severity", "medium"]
+        ["scan", str(_YAML_BILLION_LAUGHS), "--format", "json", "--fail-on-severity", "medium"]
     )
 
     assert exit_code == 1
@@ -32,7 +33,7 @@ def test_fail_on_severity_exits_nonzero_when_threshold_met(capsys):
 
 def test_fail_on_severity_exits_zero_when_threshold_not_met(capsys):
     exit_code = main(
-        ["scan", str(_UNBOUNDED_RECURSION), "--format", "json", "--fail-on-severity", "critical"]
+        ["scan", str(_YAML_BILLION_LAUGHS), "--format", "json", "--fail-on-severity", "critical"]
     )
 
     assert exit_code == 0

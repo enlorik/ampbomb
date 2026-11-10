@@ -38,8 +38,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--experimental-recursive-depth",
         dest="experimental_recursive_depth",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="run the recursive-depth check (heuristic, higher false-positive risk)",
+        default=False,
+        help=(
+            "run the recursive-depth check (off by default - dogfooding against "
+            "real repos found a 2-in-3 false-positive rate, see README)"
+        ),
     )
 
     return parser
