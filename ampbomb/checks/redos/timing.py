@@ -29,6 +29,20 @@ def _flags_to_int(flags: str) -> int:
     return value
 
 
+def _normalize_for_python_engine(pattern: str) -> str:
+    # `[^]` ("negated empty class") is a common JS idiom for "match any
+    # character including newlines" - Python's `[^]` isn't a negated-empty
+    # class at all (an unescaped `]` right after `[^` is a literal `]`
+    # inside the class, so this parses as an unterminated/different class
+    # instead), so confirming a JS-sourced pattern verbatim against Python's
+    # `re` either errors out or tests the wrong thing. `[\s\S]` is Python's
+    # exact equivalent (every whitespace or non-whitespace character, i.e.
+    # everything) - substituting it keeps confirmation meaningful for this
+    # one well-known cross-engine idiom without attempting full JS-regex
+    # translation.
+    return pattern.replace("[^]", r"[\s\S]")
+
+
 @dataclass
 class TimingResult:
     vulnerable: bool
@@ -88,9 +102,31 @@ def _times_out(pattern: str, text: str, re_flags: int, timeout: float) -> bool:
     return False
 
 
+def confirm_attack_string(
+    pattern: str, attack_string: str, flags: str = "", timeout: float = TIMEOUT_SECONDS
+) -> bool:
+    """Replay a specific reported attack string against the real engine.
+
+    An automata-based verifier reasons about the pattern in the abstract and
+    can report an attack string that looks exploitable on paper but never
+    actually drives the real engine into catastrophic backtracking (e.g. an
+    anchor the verifier didn't account for cuts the search short in
+    practice). Treat its "vulnerable" verdict as a hypothesis, not a fact,
+    until this confirms the exact string it handed back actually times out.
+    """
+    pattern = _normalize_for_python_engine(pattern)
+    re_flags = _flags_to_int(flags)
+    try:
+        re.compile(pattern, re_flags)
+    except (re.error, RecursionError, OverflowError):
+        return False
+    return _times_out(pattern, attack_string, re_flags, timeout)
+
+
 def check_pattern(
     pattern: str, timeout: float = TIMEOUT_SECONDS, n: int = TEST_N, flags: str = ""
 ) -> TimingResult:
+    pattern = _normalize_for_python_engine(pattern)
     re_flags = _flags_to_int(flags)
     try:
         re.compile(pattern, re_flags)

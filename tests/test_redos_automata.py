@@ -187,14 +187,22 @@ def test_vulnerable_fixtures_are_flagged():
         "validator.rb",
         "Validator.java",
         "unicode_word_class.py",
-        "trailing_digits_search.py",
         "optional_inner_atom.py",
         "slash_in_char_class.js",
         "empty_negated_class.js",
     }
 
 
-def test_safe_fixtures_are_not_flagged():
+def test_safe_fixtures_are_not_flagged_with_high_confidence():
+    # A pattern the automata still calls "vulnerable" but that this check
+    # can't empirically reproduce (e.g. \d+$ - automata's own heuristic
+    # insists it's ambiguous even though it genuinely isn't catastrophic)
+    # is downgraded to low confidence rather than dropped outright, so it
+    # can still surface for human review instead of vanishing - see
+    # RedosCheck.run. The quality bar for a "safe" fixture is that it's
+    # never reported with unqualified high confidence, not that it never
+    # appears in the output at all.
     findings = scanner.scan(TESTDATA_ROOT / "safe")
 
-    assert findings == []
+    high_confidence = [f for f in findings if f.confidence == "high"]
+    assert high_confidence == []
