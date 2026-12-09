@@ -42,25 +42,28 @@ def test_safe_automata_verdict_on_python_is_cross_checked_against_timing(monkeyp
     assert findings[0].rule_id == "redos.catastrophic-backtracking"
 
 
-def test_automaton_sourced_verdict_skips_confirmation_entirely(monkeypatch):
-    # source == "automaton" means recheck already built its attack string
-    # from the NFA states that create the ambiguity and runtime-verified it
-    # against the real engine itself before returning it - replaying it via
-    # confirm_attack_string, or falling back to the generic shape sweep,
-    # would just be re-proving something recheck already proved.
+def test_automaton_sourced_verdict_is_still_confirmed_against_the_real_engine(
+    monkeypatch,
+):
+    # recheck's "runtime verification" for automaton-sourced verdicts runs
+    # against its own ECMA/JS-semantics model, not necessarily the actual
+    # target engine the pattern was extracted from. Caught in practice:
+    # recheck reported unanchored \d+$ as vulnerable (degree 2) with an
+    # all-digit attack string, but re.search(r"\d+$", "0"*n) against the
+    # real Python engine is linear - it matches immediately at position 0,
+    # so there's no retry-at-every-position cost to exploit. Skipping our
+    # own confirmation for automaton-sourced verdicts let that false
+    # positive through at confidence: high. Every verdict gets replayed
+    # against the real engine regardless of source now - this one has a
+    # realistic attack string for a genuinely vulnerable pattern, so it
+    # should still confirm and land at confidence: high, just via the same
+    # path a fuzz-sourced verdict takes.
     def _vulnerable(*_args, **_kwargs):
         return automata.AutomataResult(
             vulnerable=True, attack_string="a" * 5000 + "!", source="automaton"
         )
 
-    def _fail_if_called(*_args, **_kwargs):
-        raise AssertionError(
-            "confirmation should not run at all for an automaton-sourced verdict"
-        )
-
     monkeypatch.setattr(automata, "check_pattern", _vulnerable)
-    monkeypatch.setattr(timing, "confirm_attack_string", _fail_if_called)
-    monkeypatch.setattr(timing, "check_pattern", _fail_if_called)
 
     findings = RedosCheck().run(VULNERABLE_PY)
 
@@ -68,16 +71,14 @@ def test_automaton_sourced_verdict_skips_confirmation_entirely(monkeypatch):
     assert findings[0].confidence == "high"
 
 
-def test_fuzz_sourced_verdict_confirmed_by_its_own_attack_string_skips_fallback_sweep(
+def test_vulnerable_verdict_confirmed_by_its_own_attack_string_skips_fallback_sweep(
     monkeypatch,
 ):
-    # source == "fuzz" means recheck fell back to its less-trustworthy fuzz
-    # checker, so its attack string isn't runtime-verified the same way as
-    # an automaton-sourced one. A realistically-sized attack string (long
-    # enough to actually drive ^([a-zA-Z0-9]+)+@ into real backtracking)
-    # should still confirm on its own via confirm_attack_string - the more
-    # expensive generic shape sweep in timing.check_pattern is only needed
-    # when the provided string doesn't pan out, not on every verdict.
+    # A realistically-sized attack string (long enough to actually drive
+    # ^([a-zA-Z0-9]+)+@ into real backtracking) should confirm on its own via
+    # confirm_attack_string - the more expensive generic shape sweep in
+    # timing.check_pattern is only needed when the provided string doesn't
+    # pan out, not on every vulnerable verdict, regardless of source.
     def _vulnerable(*_args, **_kwargs):
         return automata.AutomataResult(
             vulnerable=True, attack_string="a" * 5000 + "!", source="fuzz"
@@ -119,15 +120,16 @@ def test_automata_verdict_with_bad_attack_string_still_confirms_via_fallback_swe
     assert findings[0].rule_id == "redos.catastrophic-backtracking"
 
 
-def test_fuzz_sourced_verdict_unconfirmed_by_either_path_is_downgraded_not_dropped(
+def test_vulnerable_verdict_unconfirmed_by_either_path_is_downgraded_not_dropped(
     monkeypatch,
 ):
-    # A fuzz-sourced "vulnerable" verdict that neither its own attack string
-    # nor the generic shape sweep can reproduce against the real engine is
+    # A "vulnerable" verdict that neither its own attack string nor the
+    # generic shape sweep can reproduce against the real engine is
     # downgraded to low confidence rather than dropped outright, so it can
     # still surface for human review instead of vanishing - see
-    # RedosCheck.run. (Automaton-sourced verdicts skip this path entirely -
-    # see test_automaton_sourced_verdict_skips_confirmation_entirely.)
+    # RedosCheck.run. This is exactly the real \d+$ case this fix was for
+    # (see test_automaton_sourced_verdict_is_still_confirmed_against_the_real_engine):
+    # it applies regardless of whether recheck's source was automaton or fuzz.
     def _vulnerable(*_args, **_kwargs):
         return automata.AutomataResult(
             vulnerable=True, attack_string="not a real attack", source="fuzz"

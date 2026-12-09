@@ -159,12 +159,18 @@ def test_group_with_optional_inner_atom_passes_heuristic_and_is_flagged():
 
 
 def test_single_quantified_atom_passes_heuristic_when_unanchored_and_is_flagged():
-    # \d+$ has no nested group or adjacent-atom shape at all, but re.search
-    # retries the match starting at every position, so each of the O(n)
-    # start positions scans forward over the whole run of digits before
-    # failing - confirmed directly: re.search(r"\d+$", "0"*30000) is
-    # quadratic in practice even though the same pattern is linear under
-    # re.match/re.fullmatch (only one start position to try).
+    # \d+$ has no nested group or adjacent-atom shape at all. recheck still
+    # reports it vulnerable (degree 2) when unanchored, with an all-digit
+    # attack string - but that specific claim doesn't hold up: an all-digit
+    # string matches \d+$ immediately at position 0 under re.search, so
+    # there's no retry-at-every-position cost to exploit, and timing it
+    # directly confirms re.search(r"\d+$", "0"*n) is linear in practice, not
+    # quadratic. recheck's own "runtime verification" here runs against its
+    # ECMA/JS-semantics model, not the real Python engine the pattern was
+    # extracted from. This is exactly why check.py always replays the
+    # attack string against the real engine before trusting a verdict,
+    # regardless of source - this test only pins recheck's raw claim, not
+    # whether it's actually true.
     from ampbomb.checks.redos.heuristic import is_suspicious
 
     pattern = r"\d+$"
@@ -190,7 +196,6 @@ def test_vulnerable_fixtures_are_flagged():
         "optional_inner_atom.py",
         "slash_in_char_class.js",
         "empty_negated_class.js",
-        "trailing_digits_search.py",
     }
 
 
