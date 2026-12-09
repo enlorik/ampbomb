@@ -26,11 +26,11 @@ def test_falls_back_to_timing_when_automata_unavailable(monkeypatch):
 
 
 def test_safe_automata_verdict_on_python_is_cross_checked_against_timing(monkeypatch):
-    # The vendored detector models JS/ECMA regex semantics (\w is
-    # ASCII-only), so it can call a Python pattern "safe" when Python's own
-    # Unicode-aware \w actually makes it vulnerable. A Python-language
-    # "safe" verdict from automata must get a second opinion from the real
-    # engine instead of being trusted outright.
+    # recheck models JS/ECMA regex semantics (\w is ASCII-only), so it can
+    # call a Python pattern "safe" when Python's own Unicode-aware \w
+    # actually makes it vulnerable. A Python-language "safe" verdict from
+    # automata must get a second opinion from the real engine instead of
+    # being trusted outright.
     def _safe(*_args, **_kwargs):
         return automata.AutomataResult(vulnerable=False, attack_string=None)
 
@@ -42,16 +42,47 @@ def test_safe_automata_verdict_on_python_is_cross_checked_against_timing(monkeyp
     assert findings[0].rule_id == "redos.catastrophic-backtracking"
 
 
-def test_vulnerable_automata_verdict_confirmed_by_its_own_attack_string_skips_fallback_sweep(
+def test_automaton_sourced_verdict_is_still_confirmed_against_the_real_engine(
+    monkeypatch,
+):
+    # recheck's "runtime verification" for automaton-sourced verdicts runs
+    # against its own ECMA/JS-semantics model, not necessarily the actual
+    # target engine the pattern was extracted from. Caught in practice:
+    # recheck reported unanchored \d+$ as vulnerable (degree 2) with an
+    # all-digit attack string, but re.search(r"\d+$", "0"*n) against the
+    # real Python engine is linear - it matches immediately at position 0,
+    # so there's no retry-at-every-position cost to exploit. Skipping our
+    # own confirmation for automaton-sourced verdicts let that false
+    # positive through at confidence: high. Every verdict gets replayed
+    # against the real engine regardless of source now - this one has a
+    # realistic attack string for a genuinely vulnerable pattern, so it
+    # should still confirm and land at confidence: high, just via the same
+    # path a fuzz-sourced verdict takes.
+    def _vulnerable(*_args, **_kwargs):
+        return automata.AutomataResult(
+            vulnerable=True, attack_string="a" * 5000 + "!", source="automaton"
+        )
+
+    monkeypatch.setattr(automata, "check_pattern", _vulnerable)
+
+    findings = RedosCheck().run(VULNERABLE_PY)
+
+    assert len(findings) == 1
+    assert findings[0].confidence == "high"
+
+
+def test_vulnerable_verdict_confirmed_by_its_own_attack_string_skips_fallback_sweep(
     monkeypatch,
 ):
     # A realistically-sized attack string (long enough to actually drive
-    # ^([a-zA-Z0-9]+)+@ into real backtracking) should confirm on its own
-    # via confirm_attack_string - the more expensive generic shape sweep in
+    # ^([a-zA-Z0-9]+)+@ into real backtracking) should confirm on its own via
+    # confirm_attack_string - the more expensive generic shape sweep in
     # timing.check_pattern is only needed when the provided string doesn't
-    # pan out, not on every vulnerable verdict.
+    # pan out, not on every vulnerable verdict, regardless of source.
     def _vulnerable(*_args, **_kwargs):
-        return automata.AutomataResult(vulnerable=True, attack_string="a" * 5000 + "!")
+        return automata.AutomataResult(
+            vulnerable=True, attack_string="a" * 5000 + "!", source="fuzz"
+        )
 
     def _fail_if_called(*_args, **_kwargs):
         raise AssertionError(
@@ -65,6 +96,7 @@ def test_vulnerable_automata_verdict_confirmed_by_its_own_attack_string_skips_fa
     findings = RedosCheck().run(VULNERABLE_PY)
 
     assert len(findings) == 1
+    assert findings[0].confidence == "high"
 
 
 def test_automata_verdict_with_bad_attack_string_still_confirms_via_fallback_sweep():
@@ -88,17 +120,20 @@ def test_automata_verdict_with_bad_attack_string_still_confirms_via_fallback_swe
     assert findings[0].rule_id == "redos.catastrophic-backtracking"
 
 
-def test_automata_verdict_unconfirmed_by_either_path_is_downgraded_not_dropped(monkeypatch):
-    # A pattern the automata calls "vulnerable" but that neither its own
-    # attack string nor the generic shape sweep can reproduce against the
-    # real engine (the exact dogfooding failure mode - \d+$ flagged
-    # "vulnerable" when it never actually blows up) is downgraded to low
-    # confidence rather than dropped outright. Dropping it silently would
-    # also have erased the real GitPython CVE demo, whose pattern is
-    # genuinely vulnerable but whose automata-synthesized attack string is
-    # too weak to prove it either - see RedosCheck.run for the full story.
+def test_vulnerable_verdict_unconfirmed_by_either_path_is_downgraded_not_dropped(
+    monkeypatch,
+):
+    # A "vulnerable" verdict that neither its own attack string nor the
+    # generic shape sweep can reproduce against the real engine is
+    # downgraded to low confidence rather than dropped outright, so it can
+    # still surface for human review instead of vanishing - see
+    # RedosCheck.run. This is exactly the real \d+$ case this fix was for
+    # (see test_automaton_sourced_verdict_is_still_confirmed_against_the_real_engine):
+    # it applies regardless of whether recheck's source was automaton or fuzz.
     def _vulnerable(*_args, **_kwargs):
-        return automata.AutomataResult(vulnerable=True, attack_string="not a real attack")
+        return automata.AutomataResult(
+            vulnerable=True, attack_string="not a real attack", source="fuzz"
+        )
 
     def _not_vulnerable(*_args, **_kwargs):
         return timing.TimingResult(vulnerable=False, attack_string=None)

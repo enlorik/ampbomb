@@ -49,53 +49,50 @@ class RedosCheck(Check):
                 result = timing.check_pattern(extracted.pattern, flags=extracted.flags)
             else:
                 if result.vulnerable:
-                    # The vendored detector's ambiguity analysis and its
-                    # attack-string *synthesis* are separate concerns, and
-                    # dogfooding against real repos exposed both failure
-                    # directions of trusting the synthesized string alone:
-                    #
-                    # - it can be too weak for a genuinely vulnerable
-                    #   pattern (the real GitPython CVE's `(.*) <(.*?)>`
-                    #   needs its two groups separated by a literal " <" to
-                    #   create the backtracking ambiguity; the detector's
-                    #   synthesis just repeats whichever single character
-                    #   class dominates its trail, so it handed back
-                    #   `"."*40 + "!"` - correctly diagnosed as ambiguous,
-                    #   but a string nowhere close to proving it, and the
-                    #   generic shape sweep below doesn't contain that
-                    #   literal either, so it can't confirm this one on its
-                    #   own),
-                    # - and it can "confirm" a pattern that never actually
-                    #   blows up in practice (anchored or simple single/
-                    #   double-quantifier patterns like `\d+$`).
-                    #
-                    # So: replay the exact string, then the generic sweep,
-                    # but if NEITHER empirically reproduces a timeout, don't
-                    # throw the finding away - automata's own verdict can
-                    # still be right even when its proof attempt is bad.
-                    # Downgrade confidence instead, so an unconfirmed
-                    # verdict is visibly distinguished from an empirically
-                    # proven one rather than both looking equally certain.
+                    # recheck's "runtime verification" (for both automaton-
+                    # and fuzz-sourced verdicts) runs against its own
+                    # ECMA/JS-semantics model, not necessarily the actual
+                    # target engine the pattern was extracted from - the
+                    # same cross-engine gap already handled below for \w
+                    # on "safe" verdicts applies just as much to "vulnerable"
+                    # ones. Caught in practice: recheck reported \d+$
+                    # (unanchored) as vulnerable (degree 2) with an all-
+                    # digit attack string, but re.search(r"\d+$", "0"*n)
+                    # against the real Python engine is linear, not
+                    # quadratic - matches immediately at position 0, so
+                    # there's never a retry-at-every-position cost to
+                    # exploit. Trusting the source field to skip our own
+                    # confirmation let that false positive straight through
+                    # at confidence: high. Always verify against the real
+                    # engine regardless of source - recheck's much better
+                    # attack strings (vs. the old redos-detector) mean more
+                    # of them will actually pass this now, this isn't
+                    # re-litigating recheck's own proof, it's checking that
+                    # proof transfers to the engine that actually matters
+                    # here.
                     confirmed = timing.confirm_attack_string(
                         extracted.pattern,
                         result.attack_string,
                         flags=extracted.flags,
+                        degree=result.degree,
                     )
                     if not confirmed:
                         fallback = timing.check_pattern(
-                            extracted.pattern, flags=extracted.flags
+                            extracted.pattern,
+                            flags=extracted.flags,
+                            degree=result.degree,
                         )
                         if fallback.vulnerable:
                             result = fallback
                         else:
                             confidence = "low"
                 elif extracted.language == "python":
-                    # The vendored detector models JS/ECMA regex semantics,
-                    # where classes like \w are ASCII-only - Python's \w is
-                    # Unicode-aware, so a pattern pairing \w with a literal
-                    # non-ASCII character can look safe to the detector
-                    # while still blowing up for real under Python. Cross-
-                    # check a "safe" verdict against the actual engine.
+                    # recheck models JS/ECMA regex semantics, where classes
+                    # like \w are ASCII-only - Python's \w is Unicode-aware,
+                    # so a pattern pairing \w with a literal non-ASCII
+                    # character can look safe to recheck while still
+                    # blowing up for real under Python. Cross-check a
+                    # "safe" verdict against the actual engine.
                     cross_check = timing.check_pattern(
                         extracted.pattern, flags=extracted.flags
                     )

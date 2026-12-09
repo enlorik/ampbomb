@@ -7,21 +7,21 @@ from ampbomb import scanner
 from ampbomb.checks.redos import automata
 
 pytestmark = pytest.mark.skipif(
-    shutil.which("node") is None, reason="node is required to run redos-detector"
+    shutil.which("node") is None, reason="node is required to run recheck"
 )
 
 TESTDATA_ROOT = Path(__file__).resolve().parents[1] / "testdata" / "redos"
 
 
-def test_vendor_bin_lives_inside_the_ampbomb_package():
-    # The vendored detector has to ship inside the installed ampbomb package
-    # (not the repo checkout root) so it's still there after a non-editable
-    # pip install, which only packages the ampbomb* tree.
+def test_vendor_cli_lives_inside_the_ampbomb_package():
+    # The vendored recheck CLI wrapper has to ship inside the installed
+    # ampbomb package (not the repo checkout root) so it's still there after
+    # a non-editable pip install, which only packages the ampbomb* tree.
     import ampbomb
 
     package_root = Path(ampbomb.__file__).resolve().parent
-    assert automata._VENDOR_BIN.is_relative_to(package_root)
-    assert automata._VENDOR_BIN.exists()
+    assert automata._CLI_SCRIPT.is_relative_to(package_root)
+    assert automata._CLI_SCRIPT.exists()
 
 
 def test_known_vulnerable_pattern_is_flagged_with_attack_string():
@@ -159,12 +159,18 @@ def test_group_with_optional_inner_atom_passes_heuristic_and_is_flagged():
 
 
 def test_single_quantified_atom_passes_heuristic_when_unanchored_and_is_flagged():
-    # \d+$ has no nested group or adjacent-atom shape at all, but re.search
-    # retries the match starting at every position, so each of the O(n)
-    # start positions scans forward over the whole run of digits before
-    # failing - confirmed directly: re.search(r"\d+$", "0"*30000) is
-    # quadratic in practice even though the same pattern is linear under
-    # re.match/re.fullmatch (only one start position to try).
+    # \d+$ has no nested group or adjacent-atom shape at all. recheck still
+    # reports it vulnerable (degree 2) when unanchored, with an all-digit
+    # attack string - but that specific claim doesn't hold up: an all-digit
+    # string matches \d+$ immediately at position 0 under re.search, so
+    # there's no retry-at-every-position cost to exploit, and timing it
+    # directly confirms re.search(r"\d+$", "0"*n) is linear in practice, not
+    # quadratic. recheck's own "runtime verification" here runs against its
+    # ECMA/JS-semantics model, not the real Python engine the pattern was
+    # extracted from. This is exactly why check.py always replays the
+    # attack string against the real engine before trusting a verdict,
+    # regardless of source - this test only pins recheck's raw claim, not
+    # whether it's actually true.
     from ampbomb.checks.redos.heuristic import is_suspicious
 
     pattern = r"\d+$"
@@ -195,13 +201,11 @@ def test_vulnerable_fixtures_are_flagged():
 
 def test_safe_fixtures_are_not_flagged_with_high_confidence():
     # A pattern the automata still calls "vulnerable" but that this check
-    # can't empirically reproduce (e.g. \d+$ - automata's own heuristic
-    # insists it's ambiguous even though it genuinely isn't catastrophic)
-    # is downgraded to low confidence rather than dropped outright, so it
-    # can still surface for human review instead of vanishing - see
-    # RedosCheck.run. The quality bar for a "safe" fixture is that it's
-    # never reported with unqualified high confidence, not that it never
-    # appears in the output at all.
+    # can't empirically reproduce is downgraded to low confidence rather
+    # than dropped outright, so it can still surface for human review
+    # instead of vanishing - see RedosCheck.run. The quality bar for a
+    # "safe" fixture is that it's never reported with unqualified high
+    # confidence, not that it never appears in the output at all.
     findings = scanner.scan(TESTDATA_ROOT / "safe")
 
     high_confidence = [f for f in findings if f.confidence == "high"]
