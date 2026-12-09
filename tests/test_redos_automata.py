@@ -7,21 +7,21 @@ from ampbomb import scanner
 from ampbomb.checks.redos import automata
 
 pytestmark = pytest.mark.skipif(
-    shutil.which("node") is None, reason="node is required to run redos-detector"
+    shutil.which("node") is None, reason="node is required to run recheck"
 )
 
 TESTDATA_ROOT = Path(__file__).resolve().parents[1] / "testdata" / "redos"
 
 
-def test_vendor_bin_lives_inside_the_ampbomb_package():
-    # The vendored detector has to ship inside the installed ampbomb package
-    # (not the repo checkout root) so it's still there after a non-editable
-    # pip install, which only packages the ampbomb* tree.
+def test_vendor_cli_lives_inside_the_ampbomb_package():
+    # The vendored recheck CLI wrapper has to ship inside the installed
+    # ampbomb package (not the repo checkout root) so it's still there after
+    # a non-editable pip install, which only packages the ampbomb* tree.
     import ampbomb
 
     package_root = Path(ampbomb.__file__).resolve().parent
-    assert automata._VENDOR_BIN.is_relative_to(package_root)
-    assert automata._VENDOR_BIN.exists()
+    assert automata._CLI_SCRIPT.is_relative_to(package_root)
+    assert automata._CLI_SCRIPT.exists()
 
 
 def test_known_vulnerable_pattern_is_flagged_with_attack_string():
@@ -190,18 +190,17 @@ def test_vulnerable_fixtures_are_flagged():
         "optional_inner_atom.py",
         "slash_in_char_class.js",
         "empty_negated_class.js",
+        "trailing_digits_search.py",
     }
 
 
 def test_safe_fixtures_are_not_flagged_with_high_confidence():
     # A pattern the automata still calls "vulnerable" but that this check
-    # can't empirically reproduce (e.g. \d+$ - automata's own heuristic
-    # insists it's ambiguous even though it genuinely isn't catastrophic)
-    # is downgraded to low confidence rather than dropped outright, so it
-    # can still surface for human review instead of vanishing - see
-    # RedosCheck.run. The quality bar for a "safe" fixture is that it's
-    # never reported with unqualified high confidence, not that it never
-    # appears in the output at all.
+    # can't empirically reproduce is downgraded to low confidence rather
+    # than dropped outright, so it can still surface for human review
+    # instead of vanishing - see RedosCheck.run. The quality bar for a
+    # "safe" fixture is that it's never reported with unqualified high
+    # confidence, not that it never appears in the output at all.
     findings = scanner.scan(TESTDATA_ROOT / "safe")
 
     high_confidence = [f for f in findings if f.confidence == "high"]

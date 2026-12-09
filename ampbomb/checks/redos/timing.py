@@ -6,6 +6,16 @@ from dataclasses import dataclass
 TIMEOUT_SECONDS = 1.5
 TEST_N = 5000
 
+# recheck reports a polynomial degree for non-exponential vulnerable
+# patterns. A quadratic-or-worse pattern can need a bigger input and more
+# wall-clock time than the flat defaults above before it actually blows up
+# in practice, so a degree at or above this threshold gets bumped to a
+# second, larger budget - bounded to two tiers rather than scaling
+# unboundedly with the degree value itself.
+_SCALED_DEGREE_THRESHOLD = 2
+_SCALED_TIMEOUT_SECONDS = 3.0
+_SCALED_TEST_N = 20000
+
 # JS-style regex-literal flag characters mapped to the equivalent Python `re`
 # flag. "g"/"y"/"u" don't have a meaningful equivalent for a single
 # re.search() call, so they're intentionally left unmapped.
@@ -102,8 +112,18 @@ def _times_out(pattern: str, text: str, re_flags: int, timeout: float) -> bool:
     return False
 
 
+def _scaled_budget(timeout: float, n: int, degree: int | None) -> tuple[float, int]:
+    if degree is not None and degree >= _SCALED_DEGREE_THRESHOLD:
+        return max(timeout, _SCALED_TIMEOUT_SECONDS), max(n, _SCALED_TEST_N)
+    return timeout, n
+
+
 def confirm_attack_string(
-    pattern: str, attack_string: str, flags: str = "", timeout: float = TIMEOUT_SECONDS
+    pattern: str,
+    attack_string: str,
+    flags: str = "",
+    timeout: float = TIMEOUT_SECONDS,
+    degree: int | None = None,
 ) -> bool:
     """Replay a specific reported attack string against the real engine.
 
@@ -113,6 +133,10 @@ def confirm_attack_string(
     anchor the verifier didn't account for cuts the search short in
     practice). Treat its "vulnerable" verdict as a hypothesis, not a fact,
     until this confirms the exact string it handed back actually times out.
+
+    `degree` is the verifier's reported polynomial degree, if any - a
+    quadratic-or-worse pattern can need more wall-clock time than the flat
+    default before the same attack string actually times out.
     """
     pattern = _normalize_for_python_engine(pattern)
     re_flags = _flags_to_int(flags)
@@ -120,11 +144,16 @@ def confirm_attack_string(
         re.compile(pattern, re_flags)
     except (re.error, RecursionError, OverflowError):
         return False
+    timeout, _ = _scaled_budget(timeout, TEST_N, degree)
     return _times_out(pattern, attack_string, re_flags, timeout)
 
 
 def check_pattern(
-    pattern: str, timeout: float = TIMEOUT_SECONDS, n: int = TEST_N, flags: str = ""
+    pattern: str,
+    timeout: float = TIMEOUT_SECONDS,
+    n: int = TEST_N,
+    flags: str = "",
+    degree: int | None = None,
 ) -> TimingResult:
     pattern = _normalize_for_python_engine(pattern)
     re_flags = _flags_to_int(flags)
@@ -138,6 +167,8 @@ def check_pattern(
         # are real patterns a scan can hit, so leave the pattern
         # unconfirmed rather than aborting the whole scan.
         return TimingResult(vulnerable=False, attack_string=None)
+
+    timeout, n = _scaled_budget(timeout, n, degree)
 
     for shape_name, text in _attack_shapes(pattern, n).items():
         if _times_out(pattern, text, re_flags, timeout):

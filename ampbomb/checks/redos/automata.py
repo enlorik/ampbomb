@@ -1,38 +1,23 @@
 import json
-import re
 import shutil
-import string
 import subprocess
 import tempfile
-from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-_VENDOR_BIN = (
-    Path(__file__).resolve().parents[2]
-    / "vendor"
-    / "node"
-    / "node_modules"
-    / "redos-detector"
-    / "bin.js"
-)
-_SOURCE_RE = re.compile(r'"source":"([^"]+)"')
-_DEFAULT_ATTACK_CHAR = "a"
+_VENDOR_DIR = Path(__file__).resolve().parents[2] / "vendor" / "node"
+_CLI_SCRIPT = _VENDOR_DIR / "recheck-cli.mjs"
 DEFAULT_TIMEOUT = 5.0
 
-# JS-style regex-literal flag characters mapped to the matching redos-detector
-# CLI switch. "g" and "y" don't change what a single match attempt scores, so
-# they're intentionally left unmapped.
-_FLAG_TO_CLI_ARG = {
-    "i": "--caseInsensitive",
-    "s": "--dotAll",
-    "m": "--multiLine",
-    "u": "--unicode",
-}
+# recheck's own `check()` takes native JS RegExp flags directly - no CLI
+# switch translation needed, unlike redos-detector. "g"/"y" don't change
+# what a single match attempt scores, so they're intentionally left out
+# here, same as before.
+_SUPPORTED_FLAGS = frozenset("ismu")
 
 
 class AutomataUnavailable(Exception):
-    """Raised when the vendored redos-detector tool can't be invoked at all."""
+    """Raised when the vendored recheck tool can't be invoked at all."""
 
 
 @dataclass
@@ -40,40 +25,17 @@ class AutomataResult:
     vulnerable: bool
     attack_string: str | None
     score: object = None
-
-
-def _decode_trail_token(token: str) -> str:
-    try:
-        return json.loads(f'"{token}"')
-    except json.JSONDecodeError:
-        return token
-
-
-def _char_matching_token(token: str) -> str | None:
-    # A trail token is either a literal character or a regex atom (character
-    # class, escape like \d/\w) that the engine matched against. Treat short
-    # literals as literal text and everything else as a regex fragment, then
-    # find a real character that satisfies it — repeating a character the
-    # fragment doesn't accept (e.g. "a" against [0-9]) produces an attack
-    # string that fails to match at all, so it never exercises the backtrack.
-    fragment = token if len(token) > 1 else re.escape(token)
-    try:
-        compiled = re.compile(fragment)
-    except re.error:
-        return None
-    for char in string.printable:
-        if compiled.fullmatch(char):
-            return char
-    return None
-
-
-def _synthesize_attack_string(raw_stdout: str) -> str:
-    tokens = [_decode_trail_token(t) for t in _SOURCE_RE.findall(raw_stdout)]
-    for token, _count in Counter(tokens).most_common():
-        char = _char_matching_token(token)
-        if char:
-            return char * 40 + "!"
-    return _DEFAULT_ATTACK_CHAR * 40 + "!"
+    # Which of recheck's two checkers produced this verdict. "automaton"
+    # verdicts come with an attack string recheck has already built from the
+    # NFA structure and runtime-verified against the real engine itself, so
+    # check.py can trust them directly. "fuzz" is recheck's own fallback for
+    # syntax its automaton checker can't analyze (backreferences,
+    # lookaround) - it's a weaker proof, so those verdicts still go through
+    # check.py's existing confirm-then-fallback-then-downgrade path.
+    source: str = "automaton"
+    # Polynomial degree, only set when complexity.type == "polynomial".
+    # Exponential verdicts and fuzz-sourced verdicts leave this None.
+    degree: int | None = None
 
 
 def check_pattern(
@@ -86,47 +48,47 @@ def check_pattern(
     node = shutil.which("node")
     if not node:
         raise AutomataUnavailable("node is not available on PATH")
-    if not _VENDOR_BIN.exists():
-        raise AutomataUnavailable(f"vendored redos-detector not found at {_VENDOR_BIN}")
+    if not _CLI_SCRIPT.exists():
+        raise AutomataUnavailable(f"vendored recheck CLI not found at {_CLI_SCRIPT}")
 
-    # redos-detector treats an unanchored pattern as "could match starting
-    # anywhere" by downgrading it to a `[^]*?` + pattern search. That
-    # downgrade models the any-position prefix as ambiguous with whatever the
-    # pattern itself can match, which produces false "infinite score"
-    # verdicts for perfectly ordinary nested-quantifier-with-disjoint-
-    # separator patterns like `(\d+-)+\d+` when they're actually used
-    # anchored (re.match/re.fullmatch). Anchoring at `^` ourselves skips that
-    # downgrade and scores the pattern's own structure, which still correctly
-    # flags genuine cases like `(a+)+$`. Callers that know the pattern is
-    # reached through a genuinely unanchored search (re.search et al, where
-    # the any-position retry is real behavior, not a modeling artifact) pass
-    # anchor=False to preserve that.
+    # See check_pattern's historical note (still true under recheck): an
+    # unanchored pattern can only be scored as "could match starting
+    # anywhere", which would flag perfectly ordinary nested-quantifier-with-
+    # disjoint-separator patterns like `(\d+-)+\d+` when they're actually
+    # used anchored (re.match/re.fullmatch). Anchoring at `^` ourselves
+    # scores the pattern's own structure instead. Callers that know the
+    # pattern is reached through a genuinely unanchored search (re.search et
+    # al) pass anchor=False to preserve that real any-position retry.
     target = pattern
     if full_match:
-        # re.fullmatch requires the *entire* input to match, not just a
-        # prefix - anchoring at ^ alone (like plain re.match) still lets
-        # redos-detector treat anything after the pattern as optional
-        # trailing input, which can hide a real vulnerability that only
-        # shows up once the end of the string is actually pinned down too.
+        # re.fullmatch pins down the end of the string too, not just the
+        # start - anchoring at ^ alone still lets trailing input look
+        # optional, which can hide a real vulnerability that only shows up
+        # once the end is pinned down as well.
         target = f"^(?:{pattern})$"
     elif anchor and not pattern.startswith("^"):
         target = f"^(?:{pattern})"
 
-    cli_args = [_FLAG_TO_CLI_ARG[f] for f in flags if f in _FLAG_TO_CLI_ARG]
+    cli_flags = "".join(f for f in flags if f in _SUPPORTED_FLAGS)
 
-    # redos-detector's CLI calls process.exit() right after printing its
-    # result, and Node's stdout is a non-blocking async stream when it's a
-    # pipe - exit() doesn't wait for pending writes to flush, so a large
-    # trail dump can get truncated before it ever reaches us (confirmed:
-    # ^(x|xx)+$ reliably truncates through capture_output's pipe). Writing
-    # to a regular file instead sidesteps the race entirely, since file
+    # recheck's own `timeout` param (ms) lets it report a clean
+    # "status": "unknown" / "error": {"kind": "timeout"} JSON instead of
+    # racing the outer subprocess timeout, which would otherwise kill the
+    # process mid-write - same stdout-flush race that redos-detector's CLI
+    # had, see the tempfile write below.
+    internal_timeout_ms = max(int(timeout * 1000) - 500, 500)
+
+    # Node's stdout is a non-blocking async stream when it's a pipe, and a
+    # killed/exiting process doesn't wait for pending writes to flush - a
+    # large trail dump can get truncated before it ever reaches us.
+    # Writing to a regular file instead sidesteps the race, since file
     # writes on that fd are synchronous.
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as out_file:
         out_path = Path(out_file.name)
     try:
         with out_path.open("wb") as out_handle:
             subprocess.run(
-                [node, str(_VENDOR_BIN), "check", "--json", *cli_args, target],
+                [node, str(_CLI_SCRIPT), target, cli_flags, str(internal_timeout_ms)],
                 stdout=out_handle,
                 stderr=subprocess.PIPE,
                 timeout=timeout,
@@ -135,38 +97,53 @@ def check_pattern(
         stdout = out_path.read_text(errors="replace")
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         # A pattern containing an actual NUL character is valid regex
-        # source (Node itself accepts it), but subprocess.run() can't pass
-        # it through argv - it raises ValueError ("embedded null byte")
-        # instead of running at all, same as the ARG_MAX/E2BIG OSError
-        # case below. One such literal must leave the pattern unconfirmed,
-        # not abort the whole scan.
-        raise AutomataUnavailable(f"failed to invoke redos-detector: {exc}") from exc
+        # source, but subprocess.run() can't pass it through argv - it
+        # raises ValueError ("embedded null byte") instead of running at
+        # all, same as the ARG_MAX/E2BIG OSError case below. One such
+        # literal must leave the pattern unconfirmed, not abort the whole
+        # scan.
+        raise AutomataUnavailable(f"failed to invoke recheck: {exc}") from exc
     finally:
         out_path.unlink(missing_ok=True)
 
     stdout = stdout.strip()
     if not stdout:
-        # Most likely the pattern itself is invalid regex syntax and
-        # redos-detector couldn't parse it at all. timing.py's re.compile()
-        # will hit the same wall and correctly call it not vulnerable, so
-        # routing this through the same fallback as a hard automata failure
-        # gets the right answer either way.
-        raise AutomataUnavailable(f"redos-detector produced no output for: {pattern!r}")
+        raise AutomataUnavailable(f"recheck produced no output for: {pattern!r}")
 
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as exc:
-        # The trail dump got cut off mid-JSON (large/pathological patterns
-        # can produce more trail data than is safe to buffer). Treating this
-        # as "safe" would be a silent false negative on exactly the patterns
-        # most likely to be genuinely dangerous, so defer to the timing
-        # fallback instead, which measures the real thing directly.
         raise AutomataUnavailable(
-            f"redos-detector output could not be parsed for: {pattern!r}"
+            f"recheck output could not be parsed for: {pattern!r}"
         ) from exc
 
-    vulnerable = not data.get("safe", True)
-    attack_string = _synthesize_attack_string(stdout) if vulnerable else None
+    status = data.get("status")
+    if status == "unknown":
+        # recheck couldn't reach a verdict at all (its own internal timeout,
+        # or a syntax it rejects outright). Defer to the timing fallback,
+        # which measures the real engine directly, rather than silently
+        # calling this safe.
+        raise AutomataUnavailable(
+            f"recheck returned status=unknown for: {pattern!r} ({data.get('error')})"
+        )
+
+    checker = data.get("checker") or "fuzz"
+    source = "automaton" if checker == "automaton" else "fuzz"
+
+    vulnerable = status == "vulnerable"
+    attack_string = None
+    degree = None
+    complexity = data.get("complexity")
+    if vulnerable:
+        attack = data.get("attack") or {}
+        attack_string = attack.get("string")
+        if complexity and complexity.get("type") == "polynomial":
+            degree = complexity.get("degree")
+
     return AutomataResult(
-        vulnerable=vulnerable, attack_string=attack_string, score=data.get("score")
+        vulnerable=vulnerable,
+        attack_string=attack_string,
+        score=complexity,
+        source=source,
+        degree=degree,
     )

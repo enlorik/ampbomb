@@ -1,8 +1,8 @@
 {
   "name": "ampbomb-redos-vendor",
   "private": true,
-  "description": "Vendored redos-detector used by ampbomb's ReDoS check automata verifier.",
+  "description": "Vendored recheck used by ampbomb's ReDoS check automata verifier.",
   "dependencies": {
-    "redos-detector": "6.1.4"
+    "recheck": "4.6.2"
   }
 }
